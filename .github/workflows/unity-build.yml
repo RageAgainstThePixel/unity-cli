@@ -32,6 +32,8 @@ jobs:
     strategy:
       matrix: ${{ fromJSON(inputs.matrix) }}
       fail-fast: false
+    # alpha and beta streams report without gating; unity-stream-matrix flags their rows and unity-row-checks marks them neutral
+    continue-on-error: ${{ matrix.prerelease == true }}
     permissions:
       contents: read
       checks: write # to publish unit test results via checks github api

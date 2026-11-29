@@ -9,7 +9,8 @@ import updateNotifier from "update-notifier";
 import { Logger, LogLevel } from './logging';
 import { UnityCli } from './unity-cli';
 import { UnityEditor } from './unity-editor';
-import { UnityInstaller } from './unity-installer';
+import { UnityInstaller, resolveEditorExecutable } from './unity-installer';
+import { EditorSearchDirectories, FindEditorOnDisk, IsEditorNotFound, UninstallEditorFromDisk } from './editor-uninstall';
 import { BuildSecurityAlertRerunCommand, IsSecurityAlertAllowedByEnv, SECURITY_ALERT_ENV, UnitySecurityAlertError } from './unity-security';
 import { UnityVersion } from './unity-version';
 import { UnityProject } from './unity-project';
@@ -450,8 +451,8 @@ program.command('editor-logs')
 program.commandsGroup('Deprecated, forwarded to the official Unity CLI:');
 
 program.command('uninstall-unity')
-    .description('[Deprecated] Uninstall a Unity Editor version. Forwards to: unity uninstall <version> --yes')
-    .option('-e, --unity-editor <unityEditor>', 'The path to the Unity Editor executable. If unspecified, -u, --unity-version or the UNITY_EDITOR_PATH environment variable must be set.')
+    .description('[Deprecated] Uninstall a Unity Editor version. Forwards to: unity uninstall <version> --yes, and removes the editor from disk when the official CLI does not list it.')
+    .option('-e, --unity-editor <unityEditor>', 'The path to the Unity Editor executable to remove. If unspecified, -u, --unity-version or the UNITY_EDITOR_PATH environment variable must be set.')
     .option('-u, --unity-version <unityVersion>', 'The Unity version to uninstall (e.g. 2020.3.1f1, 6000.2). If unspecified, then --unity-editor must be specified.')
     .option('-c, --changeset <changeset>', 'Ignored; the official CLI uninstalls by version.')
     .option('-a, --arch <arch>', 'The Unity architecture to uninstall (x86_64, arm64).')
@@ -462,21 +463,63 @@ program.command('uninstall-unity')
         }
 
         Logger.instance.debugOptions(options);
-        const version = await forwardedEditorVersion(options);
+        const version = options.unityVersion?.toString()?.trim().replace(/\.[x*]$/i, '');
+        // -e names the exact install, so it is removed directly; UNITY_EDITOR_PATH only stands in for a missing -u
+        const editorOption = options.unityEditor?.toString()?.trim() || (version ? undefined : process.env.UNITY_EDITOR_PATH?.trim());
 
-        if (!version) {
-            Logger.instance.error('You must specify the Unity version or editor path with -u, --unity-version, -e, --unity-editor or UNITY_EDITOR_PATH.');
+        try {
+            if (editorOption) {
+                const editorPath = resolveEditorExecutable(path.resolve(editorOption));
+
+                if (!editorPath) {
+                    Logger.instance.error(`The Unity Editor was not found at ${editorOption}.`);
+                    process.exit(1);
+                }
+
+                await UninstallEditorFromDisk(editorPath);
+                process.exit(0);
+            }
+
+            if (!version) {
+                Logger.instance.error('You must specify the Unity version or editor path with -u, --unity-version, -e, --unity-editor or UNITY_EDITOR_PATH.');
+                process.exit(1);
+            }
+
+            const args = ['uninstall', version, '--yes'];
+            const arch = options.arch?.toString()?.trim();
+
+            if (arch) {
+                args.push('--architecture', arch);
+            }
+
+            Logger.instance.warn(`unity-cli uninstall-unity is deprecated and will be removed. Use the official Unity CLI instead: unity ${args.join(' ')}`);
+            const cli = await UnityCli.Get();
+            const result = await cli.Run(args, { stream: true });
+
+            if (result.exitCode === 0 || !IsEditorNotFound(`${result.stdout}\n${result.stderr}`)) {
+                process.exit(result.exitCode);
+            }
+
+            // the official CLI only sees editors in its user's Hub list and install path, so a Hub install in the default
+            // folder, or one another profile's Hub knows about, is found on disk and removed the way v3 did
+            // the parsed version drops an embedded changeset, such as 5.6.7f1 (e80cc3114ac1), which no folder carries
+            const unityVersion = new UnityVersion(version);
+            const editorPath = unityVersion.isFullyQualified()
+                ? FindEditorOnDisk(unityVersion.version, arch, EditorSearchDirectories([await cli.GetInstallPath().catch(() => undefined)]))
+                : undefined;
+
+            if (!editorPath) {
+                Logger.instance.error(`No installed Unity ${version} was found on disk either. Pass its path with -e, --unity-editor.`);
+                process.exit(result.exitCode);
+            }
+
+            Logger.instance.info(`The official Unity CLI does not list Unity ${version}; uninstalling it from ${editorPath}`);
+            await UninstallEditorFromDisk(editorPath);
+            process.exit(0);
+        } catch (error) {
+            Logger.instance.error(error instanceof Error ? error.message : `${error}`);
             process.exit(1);
         }
-
-        const args = ['uninstall', version, '--yes'];
-        const arch = options.arch?.toString()?.trim();
-
-        if (arch) {
-            args.push('--architecture', arch);
-        }
-
-        await forwardToUnityCli('uninstall-unity', args);
     });
 
 program.command('list-project-templates')
