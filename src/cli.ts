@@ -502,8 +502,10 @@ program.command('uninstall-unity')
 
             // the official CLI only sees editors in its user's Hub list and install path, so a Hub install in the default
             // folder, or one another profile's Hub knows about, is found on disk and removed the way v3 did
-            const editorPath = new UnityVersion(version).isFullyQualified()
-                ? FindEditorOnDisk(version, arch, EditorSearchDirectories([await cli.GetInstallPath().catch(() => undefined)]))
+            // the parsed version drops an embedded changeset, such as 5.6.7f1 (e80cc3114ac1), which no folder carries
+            const unityVersion = new UnityVersion(version);
+            const editorPath = unityVersion.isFullyQualified()
+                ? FindEditorOnDisk(unityVersion.version, arch, EditorSearchDirectories([await cli.GetInstallPath().catch(() => undefined)]))
                 : undefined;
 
             if (!editorPath) {

@@ -3,7 +3,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { Logger } from './logging';
-import { resolveEditorExecutable } from './unity-installer';
+import { getExecutableArchitectures, resolveEditorExecutable } from './unity-installer';
 
 /** The process and file system calls an editor uninstall makes, swappable in tests. */
 export interface EditorUninstallDeps {
@@ -56,6 +56,25 @@ export function EditorInstallRoot(editorPath: string, platform: NodeJS.Platform 
     return root;
 }
 
+/**
+ * Throws unless a path is a Unity editor executable in its install layout: `Editor/Unity.exe` on Windows,
+ * `Editor/Unity` on Linux and `Unity.app/Contents/MacOS/Unity` on macOS, so no other file's folder is removed.
+ * @param editorPath The editor executable.
+ * @param platform The platform the editor is installed on.
+ */
+export function AssertEditorLayout(editorPath: string, platform: NodeJS.Platform = process.platform): void {
+    const p = platform === 'win32' ? path.win32 : path.posix;
+    const parts = p.normalize(editorPath).split(/[\\/]+/);
+    const tail = (count: number) => parts.slice(-count).join('/');
+    const fold = (value: string) => platform === 'win32' || platform === 'darwin' ? value.toLowerCase() : value;
+    const expected = platform === 'win32' ? 'Editor/Unity.exe' : platform === 'darwin' ? 'Unity.app/Contents/MacOS/Unity' : 'Editor/Unity';
+    const count = expected.split('/').length;
+
+    if (parts.length <= count + 1 || fold(tail(count)) !== fold(expected)) {
+        throw new Error(`Not a Unity Editor executable in its install folder (expected .../${expected}): ${editorPath}`);
+    }
+}
+
 /** Whether a folder name carries an editor version (6000.1.9f1, Unity 5.6.7f1), so removing it can't take a shared folder. */
 function isVersionFolder(folder: string, platform: NodeJS.Platform): boolean {
     const p = platform === 'win32' ? path.win32 : path.posix;
@@ -72,6 +91,7 @@ function isVersionFolder(folder: string, platform: NodeJS.Platform): boolean {
 export async function UninstallEditorFromDisk(editorPath: string, deps: EditorUninstallDeps = DefaultEditorUninstallDeps, timeoutMs: number = 10 * 60 * 1000): Promise<void> {
     const logger = Logger.instance;
     const p = deps.platform === 'win32' ? path.win32 : path.posix;
+    AssertEditorLayout(editorPath, deps.platform);
     const root = EditorInstallRoot(editorPath, deps.platform);
 
     if (deps.platform === 'win32') {
@@ -186,6 +206,13 @@ export function EditorSearchDirectories(extra: (string | undefined)[], hubDataDi
  */
 export function FindEditorOnDisk(version: string, architecture: string | undefined, searchDirs: string[], hubDataDir: string = HubDataDirectory()): string | undefined {
     const arch = architecture?.toLowerCase();
+    // a binary known to be another architecture is skipped; one whose header can't be read is kept, as findCliEditor does
+    const matches = (editorPath: string | undefined): editorPath is string => {
+        if (!editorPath) { return false; }
+        if (!arch) { return true; }
+        const architectures = getExecutableArchitectures(editorPath);
+        return !architectures || architectures.some(a => a.toLowerCase() === arch);
+    };
     const hubList = readJson(path.join(hubDataDir, 'editors-v2.json')) as { data?: { version?: string; location?: string[] | string; architecture?: string }[] } | undefined;
 
     for (const entry of Array.isArray(hubList?.data) ? hubList.data : []) {
@@ -196,7 +223,7 @@ export function FindEditorOnDisk(version: string, architecture: string | undefin
         const location = Array.isArray(entry.location) ? entry.location[0] : entry.location;
         const editorPath = resolveEditorExecutable(location);
 
-        if (editorPath) {
+        if (matches(editorPath)) {
             return editorPath;
         }
     }
@@ -211,7 +238,7 @@ export function FindEditorOnDisk(version: string, architecture: string | undefin
         for (const folder of folders) {
             const editorPath = resolveEditorExecutable(path.join(dir, folder));
 
-            if (editorPath) {
+            if (matches(editorPath)) {
                 return editorPath;
             }
         }

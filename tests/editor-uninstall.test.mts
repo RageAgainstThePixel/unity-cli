@@ -90,6 +90,13 @@ describe('UninstallEditorFromDisk on Windows', () => {
         await assert.rejects(UninstallEditorFromDisk(exe, deps, 0), /still exists/);
     });
 
+    it('refuses a file that is not the editor executable', async () => {
+        const { deps, runs, removed } = fakeDeps('win32', ['C:\\work', 'C:\\work\\README.md'], () => 0);
+        await assert.rejects(UninstallEditorFromDisk('C:\\work\\README.md', deps), /Not a Unity Editor executable/);
+        await assert.rejects(UninstallEditorFromDisk('C:\\6000.1.9f1\\custom\\Unity.exe', deps), /Not a Unity Editor executable/);
+        assert.equal(runs.length + removed.length, 0);
+    });
+
     it('only removes the Editor folder of an install outside a version folder', async () => {
         const { deps, removed } = fakeDeps('win32', ['C:\\Unity', 'C:\\Unity\\Editor', 'C:\\Unity\\Editor\\Unity.exe'], () => 0);
         await UninstallEditorFromDisk('C:\\Unity\\Editor\\Unity.exe', deps);
@@ -120,6 +127,13 @@ describe('UninstallEditorFromDisk on macOS and Linux', () => {
         deps.isRoot = () => true;
         await UninstallEditorFromDisk(`${linuxRoot}/Editor/Unity`, deps);
         assert.deepEqual(runs, [{ command: 'rm', args: ['-rf', linuxRoot] }]);
+    });
+
+    it('refuses a flat layout', async () => {
+        const { deps, runs } = fakeDeps('linux', ['/opt/6000.1.9f1'], () => 0);
+        await assert.rejects(UninstallEditorFromDisk('/opt/6000.1.9f1/custom/Unity', deps), /Not a Unity Editor executable/);
+        await assert.rejects(UninstallEditorFromDisk('/opt/6000.1.9f1/Unity.app/Contents/MacOS/Unity', { ...deps, platform: 'linux' }), /Not a Unity Editor executable/);
+        assert.equal(runs.length, 0);
     });
 
     it('refuses a folder without a version in its name', async () => {
@@ -177,6 +191,18 @@ describe('FindEditorOnDisk', () => {
         }));
         assert.equal(FindEditorOnDisk('6000.1.9f1', undefined, [], hub), exe);
         assert.equal(FindEditorOnDisk('6000.1.9f1', 'arm64', [], hub), undefined);
+    });
+
+    it('skips a macOS binary of another architecture', { skip: process.platform !== 'darwin' }, () => {
+        const hub = tempDir();
+        const install = tempDir();
+        const exe = makeEditor(install, '6000.1.9f1');
+        const header = Buffer.alloc(32);
+        header.writeUInt32BE(0xcffaedfe, 0);
+        header.writeUInt32LE(0x01000007, 4);
+        fs.writeFileSync(exe, header);
+        assert.equal(FindEditorOnDisk('6000.1.9f1', 'arm64', [install], hub), undefined);
+        assert.equal(FindEditorOnDisk('6000.1.9f1', 'x86_64', [install], hub), exe);
     });
 
     it('matches architecture folders and returns undefined when nothing is installed', () => {
