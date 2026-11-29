@@ -59,64 +59,14 @@ jobs:
       - run: npm run tests
   setup:
     if: github.event.pull_request.draft == false
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
     permissions:
       contents: read
-      checks: write # to publish unit test results via checks github api
-    env:
-      LEGACY: ${{ github.event_name == 'schedule' || inputs.editors == 'legacy' }}
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
-        if: ${{ env.LEGACY != 'true' }}
-        with:
-          node-version: 24.x
-          cache: npm
-      # pull requests and pushes test the streams the official CLI offers (the LTS lines, the current release, the
-      # beta and the alpha), so a stream joins when Unity lists it and leaves when Unity stops; build-options.json keeps
-      # the platform rows and the fallback list. The monthly run tests every major.minor line in build-options-legacy.json.
-      - name: Unity streams
-        id: streams
-        if: ${{ env.LEGACY != 'true' }}
-        shell: bash
-        env:
-          UNITY_NON_INTERACTIVE: '1'
-          UNITY_NO_BANNER: '1'
-          UNITY_NO_UPDATE_CHECK: '1'
-        run: |
-          set -euo pipefail
-          options='./.github/workflows/build-options.json'
-          generated="${RUNNER_TEMP}/build-options.json"
-          # errexit does not apply inside a function called as a condition, so every step returns on failure itself
-          list_streams() {
-            npm ci --no-audit --no-fund > /dev/null || return 1
-            npm run build > /dev/null || return 1
-            # unity-cli installs the official CLI with SHA-256 verification; no license is needed to list releases
-            local cli
-            cli="$(node -e "require('./dist/index.js').UnityCli.Get().then(c => console.log(c.executable), e => { console.error(e); process.exit(1); })" | tail -n 1)" || return 1
-            [ -n "${cli}" ] || return 1
-            "${cli}" editors --releases --format json |
-              jq -c '[.data.items[].version | select(test("^[0-9]+\\.[0-9]+\\.")) | capture("^(?<s>[0-9]+\\.[0-9]+)").s] | unique_by(split(".") | map(tonumber))'
-          }
-          if streams="$(list_streams)" && [ "$(jq 'length' <<< "${streams}")" -gt 0 ]; then
-            jq --argjson streams "${streams}" '."unity-version" = $streams' "${options}" > "${generated}"
-          else
-            # a failed listing falls back to the file's own list rather than failing the step
-            echo "::warning::Could not list Unity releases, testing the fallback streams"
-            cp "${options}" "${generated}"
-          fi
-          echo "Testing Unity streams: $(jq -r '."unity-version" | join(", ")' "${generated}")"
-          echo "path=${generated}" >> "${GITHUB_OUTPUT}"
-      - uses: RageAgainstThePixel/job-builder@v1
-        id: setup-jobs
-        with:
-          build-options: ${{ env.LEGACY == 'true' && './.github/workflows/build-options-legacy.json' || steps.streams.outputs.path }}
-          # one group per editor version; every group runs at once, since macOS and Linux rows share one seat per OS
-          # and Windows rows return theirs
-          group-by: unity-version
-    outputs:
-      jobs: ${{ steps.setup-jobs.outputs.jobs }}
+    # pull requests and pushes test the streams Unity lists, with alpha and beta rows flagged as prerelease so they report
+    # without gating; the monthly run tests every major.minor line in build-options-legacy.json. One group per editor
+    # version; every group runs at once, since macOS and Linux rows share one seat per OS and Windows rows return theirs
+    uses: RageAgainstThePixel/workflows/.github/workflows/unity-stream-matrix.yml@main
+    with:
+      legacy: ${{ inputs.editors == 'legacy' }}
   # One sign-in per OS for the whole run. macOS and Linux runners share one machine identity, so the license activated
   # here serves every macOS or Linux row of this run, which then needs no sign-in of its own. It is passed on encrypted,
   # because artifacts of a public repository can be downloaded by anyone, and it is never returned: a return would
@@ -215,6 +165,14 @@ jobs:
     with:
       matrix: '{"include":[{"os":"ubuntu-latest","unity-version":"6000.3","build-target":"StandaloneLinux64","name":"negative-scenarios"}]}'
       utp-test-profile: negative
+  # one check per Unity row; failed alpha and beta rows report neutral, and ci-result stays the gate
+  row-checks:
+    needs: [setup, validate]
+    if: ${{ always() && needs.setup.result == 'success' && needs.setup.outputs.jobs }}
+    permissions:
+      actions: read
+      checks: write
+    uses: RageAgainstThePixel/workflows/.github/workflows/unity-row-checks.yml@main
   # one check that stands for the whole run, so rows can be regrouped or renamed without touching required checks
   ci-result:
     needs: [utp-batch-contract, unit-tests, setup, validate, validate-negative-scenarios]
