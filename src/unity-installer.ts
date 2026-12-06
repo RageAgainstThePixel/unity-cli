@@ -41,7 +41,17 @@ set -e
 # an Ubuntu jammy source only works on Ubuntu; a Debian or other apt host would break its own apt-get update
 if grep -qs '^ID=ubuntu$' /etc/os-release; then
   if [ ! -f /etc/apt/sources.list.d/jammy.list ]; then
-    echo "deb https://archive.ubuntu.com/ubuntu jammy main universe" > /etc/apt/sources.list.d/jammy.list
+    # the host's own mirror also carries jammy and sits next to the runner, where archive.ubuntu.com has taken a minute
+    # per request and run past the apt-get update limit; the security source is skipped in favour of the main mirror
+    mirror="$(sed -n 's/^URIs:[[:space:]]*\\([^[:space:]]*\\).*/\\1/p' /etc/apt/sources.list.d/ubuntu.sources 2> /dev/null | grep -v security | head -n 1)"
+    if [ -z "$mirror" ]; then
+      mirror="$(sed -n 's/^deb[[:space:]][[:space:]]*\\(\\[[^]]*\\][[:space:]]*\\)*\\(https*:[^[:space:]]*\\).*/\\2/p' /etc/apt/sources.list 2> /dev/null | grep -v security | head -n 1)"
+    fi
+    case "$mirror" in
+      http://*|https://*) ;;
+      *) mirror="https://archive.ubuntu.com/ubuntu" ;;
+    esac
+    echo "deb $mirror jammy main universe" > /etc/apt/sources.list.d/jammy.list
   fi
   # jammy only supplies packages the host release lacks; it never replaces the host's own packages
   printf 'Package: *\\nPin: release n=jammy\\nPin-Priority: 100\\n' > /etc/apt/preferences.d/unity-cli-jammy
