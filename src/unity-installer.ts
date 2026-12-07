@@ -45,8 +45,23 @@ if grep -qs '^ID=ubuntu$' /etc/os-release; then
   if ! grep -qsE '^[^#]*[[:space:]]jammy([[:space:]]|$)' /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; then
     # the host's own Ubuntu mirror also carries jammy and sits next to the runner, where archive.ubuntu.com has taken
     # a minute per request and run past the apt-get update limit. Only an Ubuntu archive (a URL ending in /ubuntu)
-    # serves jammy, so other repositories are passed over, and the security mirror gives way to the main one
-    mirror="$( { sed -n 's/^URIs://p' /etc/apt/sources.list.d/*.sources; sed -n 's/^deb[[:space:]]//p' /etc/apt/sources.list /etc/apt/sources.list.d/*.list; } 2> /dev/null | tr ' \\t' '\\n\\n' | grep -E '^https?://[^[:space:]]+/ubuntu/?$' | grep -v security | head -n 1)"
+    # serves jammy, so other repositories are passed over, and the security mirror gives way to the main one. GitHub's
+    # runners list their mirrors in a file (mirror+file:), which is reused as it is, keeping apt's fallback between them
+    mirror=""
+    for uri in $( { sed -n 's/^URIs://p' /etc/apt/sources.list.d/*.sources; sed -n 's/^deb[[:space:]]//p' /etc/apt/sources.list /etc/apt/sources.list.d/*.list; } 2> /dev/null | tr ' \\t' '\\n\\n' | grep -v security); do
+      case "$uri" in
+        mirror+file:/*)
+          if grep -qsE '^https?://[^[:space:]]+/ubuntu/?([[:space:]]|$)' "\${uri#mirror+file:}"; then
+            mirror="$uri"
+            break
+          fi
+          ;;
+        http://*/ubuntu|http://*/ubuntu/|https://*/ubuntu|https://*/ubuntu/)
+          mirror="$uri"
+          break
+          ;;
+      esac
+    done
     if [ -z "$mirror" ]; then
       mirror="https://archive.ubuntu.com/ubuntu"
     fi
