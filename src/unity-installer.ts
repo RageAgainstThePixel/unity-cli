@@ -17,6 +17,9 @@ import { UnityVersion } from './unity-version';
 import { FindAbsolutePath, HasErrorAnnotation, UnityCli, UnityCliError } from './unity-cli';
 import { IsPathUnder } from './process-tracker';
 import { ClearExecutableStack } from './elf';
+import { ReportHubLogOnFailure } from './hub-logs';
+import { DefaultHubInstallPath } from './editor-uninstall';
+import { ChooseInstallRoot, CliModuleInfo, EstimateInstallBytes, WindowsDriveRoots } from './install-disk';
 import {
     DownloadFile,
     DownloadOptions,
@@ -273,6 +276,7 @@ export class UnityInstaller {
                 await this.installLinuxDependencies(unityVersion);
             }
 
+            await this.useRoomyInstallDrive(cli, requestedModules, info.moduleInfo);
             this.logger.ci(`Installing Unity ${unityVersion.toString()}...`);
             const args = ['install', unityVersion.version];
 
@@ -339,7 +343,10 @@ export class UnityInstaller {
         if (result.exitCode !== 0) {
             // a retryable code that outlasts the retry is named as one, so ClassifyFailure marks it for a later rerun
             const retryable = RETRYABLE_EXIT_CODES.includes(result.exitCode) ? 'retryable ' : '';
-            throw new UnityCliError(`unity ${args.join(' ')} failed with ${retryable}exit code ${result.exitCode}`, result.exitCode, HasErrorAnnotation(`${result.stdout}\n${result.stderr}`));
+            // the CLI's own output stops at "INSTALL_FAILED"; the reason is only in its log file
+            const reasons = ReportHubLogOnFailure(args[0] ?? 'install');
+            const reason = reasons.length > 0 ? `: ${reasons.join('; ')}` : '';
+            throw new UnityCliError(`unity ${args.join(' ')} failed with ${retryable}exit code ${result.exitCode}${reason}`, result.exitCode, HasErrorAnnotation(`${result.stdout}\n${result.stderr}`));
         }
     }
 
@@ -347,10 +354,43 @@ export class UnityInstaller {
      * Reads a release's modules and warnings with `unity editors info`.
      * @returns The module ids, undefined when they could not be read, and the warnings the CLI returned.
      */
-    private async getEditorInfo(cli: UnityCli, unityVersion: UnityVersion): Promise<{ modules: string[] | undefined; warnings: unknown[] }> {
-        const { exitCode, envelope } = await cli.RunJson<{ modules?: { id: string }[] }>(['editors', 'info', unityVersion.version]);
+    private async getEditorInfo(cli: UnityCli, unityVersion: UnityVersion): Promise<{ modules: string[] | undefined; moduleInfo: CliModuleInfo[] | undefined; warnings: unknown[] }> {
+        const { exitCode, envelope } = await cli.RunJson<{ modules?: CliModuleInfo[] }>(['editors', 'info', unityVersion.version]);
         const warnings = Array.isArray(envelope?.warnings) ? envelope.warnings : [];
-        return { modules: exitCode === 0 ? envelope?.data?.modules?.map(module => module.id) : undefined, warnings };
+        const moduleInfo = exitCode === 0 ? envelope?.data?.modules : undefined;
+        return { modules: moduleInfo?.map(module => module.id), moduleInfo, warnings };
+    }
+
+    /**
+     * Moves editor installs to the drive with room when the default one is too small for this install. A full drive
+     * fails the module installers with "Error happened while executing the installer", and hosted Windows runners keep
+     * about 28 GB free on C:, which an editor with the Android, UWP and Windows modules can use up.
+     * Only the default folder is moved; a folder chosen with --install-path or the CLI stays.
+     */
+    private async useRoomyInstallDrive(cli: UnityCli, requestedModules: string[], moduleInfo: CliModuleInfo[] | undefined): Promise<void> {
+        if (process.platform !== 'win32') {
+            return;
+        }
+
+        try {
+            const current = await cli.GetInstallPath();
+
+            if (path.resolve(current).toLowerCase() !== path.resolve(DefaultHubInstallPath()).toLowerCase()) {
+                return;
+            }
+
+            const choice = ChooseInstallRoot(current, EstimateInstallBytes(moduleInfo, requestedModules, true), WindowsDriveRoots());
+
+            if (!choice) {
+                return;
+            }
+
+            const gb = (bytes: number) => (bytes / (1024 * 1024 * 1024)).toFixed(1);
+            this.logger.info(`${current} has ${gb(choice.currentFree)} GB free, too little for this install. Installing editors to ${choice.installPath} (${gb(choice.chosenFree)} GB free) instead.`);
+            await cli.SetInstallPath(choice.installPath);
+        } catch (error) {
+            this.logger.warn(`Could not check the free disk space for the install: ${error}`);
+        }
     }
 
     /**

@@ -67,7 +67,59 @@ jobs:
     uses: RageAgainstThePixel/workflows/.github/workflows/unity-stream-matrix.yml@main
     with:
       legacy: ${{ inputs.editors == 'legacy' }}
-  # One sign-in per OS for the whole run. macOS and Linux runners share one machine identity, so the license activated
+  # the same targets and modules unity-setup installs for a row, in one call and with no player build
+  install-setup:
+    if: github.event.pull_request.draft == false
+    permissions:
+      contents: read
+    uses: RageAgainstThePixel/workflows/.github/workflows/unity-stream-matrix.yml@main
+    with:
+      legacy: ${{ inputs.editors == 'legacy' }}
+      build-options: ./.github/workflows/install-options.json
+      legacy-build-options: ./.github/workflows/install-options-legacy.json
+      job-name-prefix: Install
+  install:
+    if: ${{ !cancelled() && needs.install-setup.result == 'success' && needs.install-setup.outputs.jobs }}
+    needs: install-setup
+    name: ${{ matrix.jobs.name }}
+    permissions:
+      contents: read
+    strategy:
+      matrix: ${{ fromJSON(needs.install-setup.outputs.jobs) }}
+      fail-fast: false
+    uses: ./.github/workflows/unity-install.yml
+    with:
+      matrix: ${{ toJSON(matrix.jobs.matrix) }}
+      allow-security-alert: ${{ github.event_name == 'schedule' || inputs.editors == 'legacy' }}
+  # fails when the install rows drift from the ones unity-setup tests
+  install-options-sync:
+    if: github.event.pull_request.draft == false
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: .github/
+      - name: Compare with unity-setup
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # the rows that install something: the build targets and modules of each OS, without the "None" rows
+          rows='[.include[] | select((."build-targets" // "None") != "None") | {os, "build-targets", modules}] | sort_by(.os)'
+          for pair in install-options.json:build-options.json install-options-legacy.json:build-options-legacy.json; do
+            ours=".github/workflows/${pair%%:*}"
+            theirs="$(mktemp)"
+            gh api "repos/RageAgainstThePixel/unity-setup/contents/.github/workflows/${pair##*:}?ref=main" -H 'Accept: application/vnd.github.raw+json' > "${theirs}"
+            if ! diff <(jq -S "${rows}" "${ours}") <(jq -S "${rows}" "${theirs}"); then
+              echo "::error::${ours} installs different targets or modules than unity-setup's ${pair##*:}"
+              exit 1
+            fi
+            echo "${ours} matches unity-setup ${pair##*:}"
+          done  # One sign-in per OS for the whole run. macOS and Linux runners share one machine identity, so the license activated
   # here serves every macOS or Linux row of this run, which then needs no sign-in of its own. It is passed on encrypted,
   # because artifacts of a public repository can be downloaded by anyone, and it is never returned: a return would
   # revoke it for every job on that identity, other repositories' included. license-cleanup deletes it after the run.
@@ -167,7 +219,7 @@ jobs:
       utp-test-profile: negative
   # one check per Unity row; failed alpha and beta rows report neutral, and ci-result stays the gate
   row-checks:
-    needs: [setup, validate]
+    needs: [setup, validate, install-setup, install]
     if: ${{ always() && needs.setup.result == 'success' && needs.setup.outputs.jobs }}
     permissions:
       actions: read
@@ -175,7 +227,7 @@ jobs:
     uses: RageAgainstThePixel/workflows/.github/workflows/unity-row-checks.yml@main
   # one check that stands for the whole run, so rows can be regrouped or renamed without touching required checks
   ci-result:
-    needs: [utp-batch-contract, unit-tests, setup, validate, validate-negative-scenarios]
+    needs: [utp-batch-contract, unit-tests, setup, validate, install-setup, install, install-options-sync, validate-negative-scenarios]
     # skipped with the rest on a draft, rather than green with nothing tested
     if: ${{ always() && github.event.pull_request.draft != true }}
     runs-on: ubuntu-latest
