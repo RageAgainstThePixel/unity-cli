@@ -409,7 +409,14 @@ const TRANSIENT_NETWORK_CODES = new Set(['ECONNRESET', 'ECONNABORTED', 'ETIMEDOU
  * 408, 429 or 5xx response. Other failures, such as a 404 or a hash mismatch, repeat and are not retried.
  */
 export function IsTransientNetworkError(error: unknown): boolean {
-    const code = (error as { code?: unknown } | undefined)?.code;
+    const status = (error as { status?: unknown } | undefined)?.status;
+
+    // an error that carries an HTTP status is judged by the status alone, whatever its body says
+    if (typeof status === 'number') {
+        return status === 408 || status === 429 || status >= 500;
+    }
+
+    const code = (error as { code?: unknown } | undefined)?.code ?? (error as { cause?: { code?: unknown } } | undefined)?.cause?.code;
 
     if (typeof code === 'string' && TRANSIENT_NETWORK_CODES.has(code)) {
         return true;
@@ -417,7 +424,58 @@ export function IsTransientNetworkError(error: unknown): boolean {
 
     const message = error instanceof Error ? error.message : String(error);
     return /^(Error: )?aborted$/.test(message.trim())
-        || /socket hang up|timed out|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|HTTP (?:408|429|5\d\d)\b/i.test(message);
+        || /fetch failed|socket hang up|timed out|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|HTTP (?:408|429|5\d\d)\b/i.test(message);
+}
+
+/** A failed HTTP request, with the status that decides whether it is tried again. */
+export class HttpStatusError extends Error {
+    constructor(message: string, public readonly status: number) {
+        super(message);
+        this.name = 'HttpStatusError';
+    }
+}
+
+/** The result shape of the Unity Releases API client. */
+export interface ApiResult<T> {
+    data?: T;
+    error?: unknown;
+    response?: { status?: number };
+}
+
+/**
+ * Calls a Unity web API and retries transient failures (5xx, 429, 408 and network errors) with bounded backoff.
+ * Other 4xx responses fail at once.
+ * @param description What is being asked, for the warning and the error.
+ * @param call One request to the API.
+ * @param options Tries and waits.
+ * @returns The response data.
+ * @throws An HttpStatusError when the API answers with an error, or the network error.
+ */
+export async function RetryApiCall<T>(description: string, call: () => Promise<ApiResult<T>>, options: RetryOptions = {}): Promise<T | undefined> {
+    return RetryTransient(description, async () => {
+        const result = await call();
+
+        if (result.error) {
+            const status = result.response?.status ?? (result.error as { status?: unknown }).status;
+            throw new HttpStatusError(`${description} failed: ${typeof status === 'number' ? `HTTP ${status}: ` : ''}${JSON.stringify(result.error, null, 2)}`, typeof status === 'number' ? status : 0);
+        }
+
+        return result.data;
+    }, options);
+}
+
+/** GETs a URL with fetch, retrying transient failures, and returns the body text. */
+export async function FetchText(url: string, options: RetryOptions = {}): Promise<string> {
+    return RetryTransient(`GET ${url}`, async () => {
+        const response = await fetch(url);
+        const text = await response.text();
+
+        if (!response.ok) {
+            throw new HttpStatusError(`GET ${url} failed: HTTP ${response.status}`, response.status);
+        }
+
+        return text;
+    }, options);
 }
 
 export interface RetryOptions {

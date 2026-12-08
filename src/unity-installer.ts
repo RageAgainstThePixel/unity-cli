@@ -22,6 +22,8 @@ import { DefaultHubInstallPath } from './editor-uninstall';
 import { ChooseInstallRoot, CliModuleInfo, EstimateInstallBytes, WindowsDriveRoots } from './install-disk';
 import {
     DownloadFile,
+    FetchText,
+    RetryApiCall,
     DownloadOptions,
     Exec,
     GetTempDir,
@@ -320,7 +322,7 @@ export class UnityInstaller {
                 '--child-modules',
                 '--accept-eula',
                 '--yes'
-            ]);
+            ], { version: unityVersion.version, architecture: unityVersion.architecture.toLowerCase(), modules: requestedModules });
         }
 
         if (unityVersion.isGreaterThanOrEqualTo('6000.0.0')) {
@@ -335,7 +337,7 @@ export class UnityInstaller {
         return editorPath;
     }
 
-    private async execWithRetry(cli: UnityCli, args: string[]): Promise<void> {
+    private async execWithRetry(cli: UnityCli, args: string[], verify?: { version: string; architecture: string; modules: string[] }): Promise<void> {
         let result = await cli.Run(args, { stream: true });
 
         if (RETRYABLE_EXIT_CODES.includes(result.exitCode)) {
@@ -355,6 +357,8 @@ export class UnityInstaller {
 
         // install-modules fails when every requested module is already installed
         if (result.exitCode !== 0 && args[0] === 'install-modules' && `${result.stdout}${result.stderr}`.includes('No modules found to install')) {
+            // the CLI says this when nothing is left to install, which a module whose installer failed earlier must not look like
+            await this.verifyModulesInstalled(cli, verify);
             this.logger.info('The requested modules are already installed.');
             return;
         }
@@ -366,6 +370,40 @@ export class UnityInstaller {
             const reasons = ReportHubLogOnFailure(args[0] ?? 'install');
             const reason = reasons.length > 0 ? `: ${reasons.join('; ')}` : '';
             throw new UnityCliError(`unity ${args.join(' ')} failed with ${retryable}exit code ${result.exitCode}${reason}`, result.exitCode, HasErrorAnnotation(`${result.stdout}\n${result.stderr}`));
+        }
+    }
+
+    /**
+     * Fails when the CLI reports a requested module as not installed. `unity modules list` marks each module of an
+     * installed editor; when it gives no such mark, the module state cannot be checked and the install stands.
+     */
+    private async verifyModulesInstalled(cli: UnityCli, verify: { version: string; architecture: string; modules: string[] } | undefined): Promise<void> {
+        if (!verify || verify.modules.length === 0) {
+            return;
+        }
+
+        const { exitCode, envelope } = await cli.RunJson<unknown>(['modules', 'list', verify.version, '--architecture', verify.architecture]);
+        const data = envelope?.data as unknown;
+        const entries = (Array.isArray(data) ? data : (data as { modules?: unknown } | undefined)?.modules) as Record<string, unknown>[] | undefined;
+
+        if (exitCode !== 0 || !Array.isArray(entries)) {
+            this.logger.debug(`Could not list the modules of Unity ${verify.version} to confirm them (exit code ${exitCode})`);
+            return;
+        }
+
+        const missing: string[] = [];
+
+        for (const id of verify.modules) {
+            const entry = entries.find(module => module.id === id);
+            const flag = entry && ['installed', 'isInstalled', 'selected'].map(key => entry[key]).find(value => typeof value === 'boolean');
+
+            if (flag === false) {
+                missing.push(id);
+            }
+        }
+
+        if (missing.length > 0) {
+            throw new UnityCliError(`unity install-modules found nothing to install, but ${missing.join(', ')} ${missing.length > 1 ? 'are' : 'is'} not installed for Unity ${verify.version}`, INSTALL_FAILED_EXIT_CODE, false);
         }
     }
 
@@ -676,14 +714,10 @@ export class UnityInstaller {
     private static async getReleaseIntegrity(unityVersion: UnityVersion): Promise<Map<string, string>> {
         const integrity = new Map<string, string>();
         const releasesClient = new UnityReleasesClient();
-        const { data, error } = await releasesClient.api.Release.getUnityReleases({
+        const data = await RetryApiCall(`Reading the checksums for Unity ${unityVersion.version}`, () => releasesClient.api.Release.getUnityReleases({
             url: '/unity/editor/release/v1/releases',
             query: { version: unityVersion.version, limit: 5 },
-        } as GetUnityReleasesData);
-
-        if (error) {
-            throw new Error(`Failed to read the checksums for Unity ${unityVersion.version}: ${JSON.stringify(error)}`);
-        }
+        } as GetUnityReleasesData));
 
         const collect = (entries: unknown): void => {
             if (!Array.isArray(entries)) { return; }
@@ -1092,11 +1126,7 @@ done
         Logger.instance.debug(`Get Unity Release: ${JSON.stringify(request, null, 2)}`);
 
         async function getRelease() {
-            const { data, error } = await releasesClient.api.Release.getUnityReleases(request);
-
-            if (error) {
-                throw new Error(`Failed to get Unity releases: ${JSON.stringify(error, null, 2)}`);
-            }
+            const data = await RetryApiCall('Getting the Unity releases', () => releasesClient.api.Release.getUnityReleases(request));
 
             if (!data || !data.results || data.results.length === 0) {
                 throw new Error(`No Unity releases found for version: ${version}`);
@@ -1140,13 +1170,9 @@ done
         }
 
         try {
+            // transient failures (5xx, 429, 408, network) are retried inside the API call
             return await getRelease();
         } catch (error) {
-            if (error instanceof Error && error.message.includes('fetch failed')) {
-                // Transient network error, retry once
-                return await getRelease();
-            }
-
             throw new Error(`Failed to get Unity releases: ${error}`);
         }
     }
@@ -1154,12 +1180,7 @@ done
     private static async fallbackVersionLookup(unityVersion: UnityVersion): Promise<UnityVersion> {
         const url = `https://unity.com/releases/editor/whats-new/${unityVersion.version}`;
         Logger.instance.debug(`Fetching release page: "${url}"`);
-        const response = await fetch(url);
-        const responseText = await response.text();
-
-        if (!response.ok) {
-            throw new Error(`Failed to fetch changeset for Unity ${unityVersion.toString()} [${response.status}] "${url}"`);
-        }
+        const responseText = await FetchText(url);
 
         const match = responseText.match(/unityhub:\/\/(?<version>\d+\.\d+\.\d+[abcfpx]?\d*)\/(?<changeset>[a-zA-Z0-9]+)/);
 

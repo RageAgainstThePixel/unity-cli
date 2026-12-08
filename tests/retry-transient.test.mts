@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import * as assert from 'node:assert/strict';
-import { IsTransientNetworkError, RetryTransient } from '../dist/utilities.js';
+import { HttpStatusError, IsTransientNetworkError, RetryApiCall, RetryTransient } from '../dist/utilities.js';
 
 const noSleep = async () => undefined;
 
@@ -65,5 +65,44 @@ describe('RetryTransient', () => {
         let calls = 0;
         await assert.rejects(RetryTransient('test', async () => { calls++; throw new Error('HTTP 404'); }, { sleep: noSleep }), /404/);
         assert.equal(calls, 1);
+    });
+});
+
+describe('RetryApiCall', () => {
+    const failure = (status: number) => async () => ({ error: { status, title: 'x' }, response: { status } });
+
+    it('retries a 500 from the Unity API until it succeeds', async () => {
+        let calls = 0;
+        const data = await RetryApiCall('releases', async () => (++calls < 3 ? failure(500)() : { data: { ok: true } }), { sleep: noSleep });
+        assert.deepEqual(data, { ok: true });
+        assert.equal(calls, 3);
+    });
+
+    it('retries 408, 429 and 503', async () => {
+        for (const status of [408, 429, 503]) {
+            let calls = 0;
+            await RetryApiCall('releases', async () => (++calls < 2 ? failure(status)() : { data: 1 }), { sleep: noSleep });
+            assert.equal(calls, 2, String(status));
+        }
+    });
+
+    it('gives up after the tries with the status in the error', async () => {
+        let calls = 0;
+        await assert.rejects(RetryApiCall('releases', async () => { calls++; return failure(500)(); }, { attempts: 3, sleep: noSleep }), /HTTP 500/);
+        assert.equal(calls, 3);
+    });
+
+    it('does not retry other 4xx responses, even when the body mentions a timeout', async () => {
+        for (const status of [400, 401, 403, 404]) {
+            let calls = 0;
+            await assert.rejects(RetryApiCall('releases', async () => { calls++; return { error: { status, title: 'timed out' }, response: { status } }; }, { sleep: noSleep }), HttpStatusError);
+            assert.equal(calls, 1, String(status));
+        }
+    });
+
+    it('retries a thrown network error', async () => {
+        let calls = 0;
+        await RetryApiCall('releases', async () => { if (++calls < 2) { throw new TypeError('fetch failed'); } return { data: 1 }; }, { sleep: noSleep });
+        assert.equal(calls, 2);
     });
 });
