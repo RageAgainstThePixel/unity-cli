@@ -46,7 +46,7 @@ describe('WindowsDriveRoots', () => {
 
 describe('ChooseInstallRoot', () => {
     const current = 'C:\\Program Files\\Unity\\Hub\\Editor';
-    const freeOf = (map: { [root: string]: number }) => (target: string) => map[path.parse(target).root.toUpperCase()];
+    const freeOf = (map: { [root: string]: number }) => (target: string) => map[path.win32.parse(target).root.toUpperCase()];
 
     it('keeps the current folder when it has room', () => {
         assert.equal(ChooseInstallRoot(current, 10 * GIB, ['C:\\', 'D:\\'], freeOf({ 'C:\\': 60 * GIB, 'D:\\': 200 * GIB })), undefined);
@@ -54,7 +54,7 @@ describe('ChooseInstallRoot', () => {
 
     it('moves to the drive with the most room when the current one is too small', () => {
         const choice = ChooseInstallRoot(current, 30 * GIB, ['C:\\', 'D:\\', 'E:\\'], freeOf({ 'C:\\': 28 * GIB, 'D:\\': 200 * GIB, 'E:\\': 100 * GIB }));
-        assert.equal(choice?.installPath, path.join('D:\\', 'Unity', 'Hub', 'Editor'));
+        assert.equal(choice?.installPath, path.win32.join('D:\\', 'Unity', 'Hub', 'Editor'));
         assert.equal(choice?.currentFree, 28 * GIB);
     });
 

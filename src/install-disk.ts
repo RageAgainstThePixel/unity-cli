@@ -133,7 +133,8 @@ export function ChooseInstallRoot(
         return undefined;
     }
 
-    const currentRoot = path.parse(path.resolve(currentInstallPath)).root.toLowerCase();
+    // drive roots are Windows paths, so they are read as such on any host
+    const currentRoot = path.win32.parse(path.win32.resolve(currentInstallPath)).root.toLowerCase();
     let best: { root: string; free: number } | undefined;
 
     for (const root of roots) {
@@ -148,5 +149,5 @@ export function ChooseInstallRoot(
         }
     }
 
-    return best ? { installPath: path.join(best.root, 'Unity', 'Hub', 'Editor'), currentFree, chosenFree: best.free } : undefined;
+    return best ? { installPath: path.win32.join(best.root, 'Unity', 'Hub', 'Editor'), currentFree, chosenFree: best.free } : undefined;
 }
