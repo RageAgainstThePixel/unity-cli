@@ -370,6 +370,10 @@ export async function extractZipNative(
  * @throws If the response status is not 200 or the request fails.
  */
 export async function HttpsGetText(url: string): Promise<string> {
+    return RetryTransient(`GET ${url}`, () => httpsGetTextOnce(url));
+}
+
+function httpsGetTextOnce(url: string): Promise<string> {
     return new Promise((resolve, reject) => {
         const request = https.get(url, { timeout: DOWNLOAD_IDLE_TIMEOUT_MS }, (response) => {
             if (response.statusCode !== 200) {
@@ -397,6 +401,64 @@ export async function HttpsGetText(url: string): Promise<string> {
     });
 }
 
+/** Error codes of a network that may work on the next try. */
+const TRANSIENT_NETWORK_CODES = new Set(['ECONNRESET', 'ECONNABORTED', 'ETIMEDOUT', 'ENOTFOUND', 'EAI_AGAIN', 'EPIPE', 'ECONNREFUSED', 'UND_ERR_SOCKET', 'UND_ERR_CONNECT_TIMEOUT']);
+
+/**
+ * Whether a failed request may succeed when repeated: a dropped or aborted connection, a timeout, a DNS failure, a
+ * 408, 429 or 5xx response. Other failures, such as a 404 or a hash mismatch, repeat and are not retried.
+ */
+export function IsTransientNetworkError(error: unknown): boolean {
+    const code = (error as { code?: unknown } | undefined)?.code;
+
+    if (typeof code === 'string' && TRANSIENT_NETWORK_CODES.has(code)) {
+        return true;
+    }
+
+    const message = error instanceof Error ? error.message : String(error);
+    return /^(Error: )?aborted$/.test(message.trim())
+        || /socket hang up|timed out|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|HTTP (?:408|429|5\d\d)\b/i.test(message);
+}
+
+export interface RetryOptions {
+    /** Tries in all, the first included. Default 4. */
+    attempts?: number;
+    /** Wait before the second try; it doubles after each failure. Default 1000 ms. */
+    baseDelayMs?: number;
+    /** The longest wait. Default 15000 ms. */
+    maxDelayMs?: number;
+    /** Replaces the wait, for tests. */
+    sleep?: (ms: number) => Promise<void>;
+}
+
+/**
+ * Runs an operation again when it fails with a transient network error, waiting longer after each failure.
+ * @param description What is being done, for the warning.
+ * @param operation The work to try.
+ * @param options Tries and waits.
+ * @throws The last error, or the first one that is not transient.
+ */
+export async function RetryTransient<T>(description: string, operation: () => Promise<T>, options: RetryOptions = {}): Promise<T> {
+    const attempts = Math.max(1, options.attempts ?? 4);
+    const baseDelay = options.baseDelayMs ?? 1000;
+    const maxDelay = options.maxDelayMs ?? 15000;
+    const sleep = options.sleep ?? ((ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms)));
+
+    for (let attempt = 1; ; attempt++) {
+        try {
+            return await operation();
+        } catch (error) {
+            if (attempt >= attempts || !IsTransientNetworkError(error)) {
+                throw error;
+            }
+
+            const delay = Math.min(maxDelay, baseDelay * 2 ** (attempt - 1));
+            const message = error instanceof Error ? error.message : String(error);
+            logger.warn(`${description} failed (${message}), retrying in ${Math.round(delay / 1000)}s (attempt ${attempt + 1} of ${attempts})...`);
+            await sleep(delay);
+        }
+    }
+}
 /** A download fails when no data arrives for this long. */
 const DOWNLOAD_IDLE_TIMEOUT_MS = 2 * 60 * 1000;
 
@@ -441,6 +503,13 @@ export async function Sha256FileHex(filePath: string): Promise<string> {
 export async function DownloadFile(url: string, downloadPath: string, options: DownloadOptions = {}): Promise<void> {
     logger.ci(`Downloading from ${url} to ${downloadPath}...`);
     await fs.promises.mkdir(path.dirname(downloadPath), { recursive: true });
+    // a dropped connection, a DNS blip or a CDN 5xx is tried again; the hash is checked once, on the finished file
+    await RetryTransient(`Download of ${url}`, () => downloadOnce(url, downloadPath, options));
+    await verifyDownload(url, downloadPath, options);
+}
+
+/** One attempt at fetching a URL into a file, following HTTPS redirects. */
+async function downloadOnce(url: string, downloadPath: string, options: DownloadOptions): Promise<void> {
     // installers move between hosts, so HTTPS redirects are followed; every download is checked against a pinned
     // SHA-256 or Releases API integrity value afterwards, so where it was served from does not change what is accepted
     let currentUrl = url;
@@ -493,7 +562,10 @@ export async function DownloadFile(url: string, downloadPath: string, options: D
 
     await new Promise((r) => setTimeout(r, 100));
     await fs.promises.access(downloadPath, fs.constants.R_OK);
+}
 
+/** Checks a downloaded file against the SHA-256 or integrity value, deleting it when it does not match. */
+async function verifyDownload(url: string, downloadPath: string, options: DownloadOptions): Promise<void> {
     if (options.sha256) {
         const actual = await Sha256FileHex(downloadPath);
 
