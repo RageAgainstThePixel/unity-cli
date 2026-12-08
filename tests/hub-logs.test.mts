@@ -86,3 +86,16 @@ describe('SummarizeHubErrors', () => {
         assert.deepEqual(SummarizeHubErrors(entries), ['Module android failed to install: Error happened while executing the installer. Aborting.']);
     });
 });
+
+describe('FormatHubLogEntry output safety', () => {
+    it('is one line with no workflow command start', () => {
+        const line = FormatHubLogEntry({ level: 'info', time: '', module: '', message: 'a\n::error::boom\r\n::endgroup::' });
+        assert.ok(!line.includes('\n'));
+        assert.ok(!line.includes('::'));
+    });
+
+    it('redacts secrets nested deeper than the depth limit', () => {
+        const entry = ParseHubLogLine(JSON.stringify({ msg: 'm', context: { a: { b: { c: { d: { e: { f: { password: 'hunter22' } } } } } } } }));
+        assert.ok(entry && !entry.message.includes('hunter22'));
+    });
+});

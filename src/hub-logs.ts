@@ -33,8 +33,13 @@ export interface HubLogEntry {
 
 /** Replaces the values of secret-looking keys, at any depth. */
 function redactObject(value: unknown, depth = 0): unknown {
-    if (depth > 6 || value === null || typeof value !== 'object') {
+    if (value === null || typeof value !== 'object') {
         return value;
+    }
+
+    // too deep to check each key, so nothing of it is printed
+    if (depth > 6) {
+        return '*****';
     }
 
     if (Array.isArray(value)) {
@@ -81,7 +86,8 @@ export function ParseHubLogLine(line: string): HubLogEntry | undefined {
 /** Formats an entry as a single sanitized line: no emails and no token-like strings. */
 export function FormatHubLogEntry(entry: HubLogEntry): string {
     const line = `${entry.time} ${entry.level} ${entry.module} ${entry.message}`.trim();
-    const safe = SanitizeLogText(line);
+    // one line, and no `::` that could start a workflow command
+    const safe = SanitizeLogText(line.replace(/[\r\n]+/g, ' ')).replace(/::/g, ': :');
     return safe.length > MAX_LINE_LENGTH ? `${safe.slice(0, MAX_LINE_LENGTH)}...` : safe;
 }
 

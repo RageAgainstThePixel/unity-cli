@@ -35,6 +35,12 @@ import {
 /** Exit codes the official CLI documents as retryable: network, install locked and timeout. */
 const RETRYABLE_EXIT_CODES = [7, 9, 14];
 
+/** The official CLI's exit code for an install where an item failed (INSTALL_FAILED). */
+const INSTALL_FAILED_EXIT_CODE = 6;
+
+/** Hub log text that names a full disk, which a second try would only repeat. */
+const DISK_FULL_PATTERN = /no space left|not enough (?:disk )?space|ENOSPC|disk (?:is )?full/i;
+
 /**
  * Packages the Unity Linux Editor needs that Ubuntu runners do not ship.
  * Some of them are only in jammy, so its archive is added as a source.
@@ -163,6 +169,8 @@ export class UnityInstaller {
     /** The 5.x release being installed from the archive, and its installers' published integrity values. */
     private archiveVersion: UnityVersion | undefined;
     private archiveIntegrity: Map<string, string> | undefined;
+    /** Whether the caller chose the install folder, which is then never moved to another drive. */
+    private installPathChosen = false;
 
     /**
      * @param cli The official Unity CLI to use. Installed on demand when omitted.
@@ -189,6 +197,7 @@ export class UnityInstaller {
     public async SetInstallPath(installPath: string): Promise<void> {
         const cli = await this.GetCli();
         await cli.SetInstallPath(path.resolve(installPath));
+        this.installPathChosen = true;
     }
 
     /**
@@ -334,6 +343,16 @@ export class UnityInstaller {
             result = await cli.Run(args[0] === 'install' ? [...args, '--resume'] : args, { stream: true });
         }
 
+        // INSTALL_FAILED: one item's installer failed. A full disk repeats, so only another failure is tried again
+        if (result.exitCode === INSTALL_FAILED_EXIT_CODE && !(args[0] === 'install-modules' && `${result.stdout}${result.stderr}`.includes('No modules found to install'))) {
+            const reasons = ReportHubLogOnFailure(args[0] ?? 'install');
+
+            if (!reasons.some(reason => DISK_FULL_PATTERN.test(reason))) {
+                this.logger.warn(`unity ${args[0]} failed with exit code ${result.exitCode}${reasons.length > 0 ? ` (${reasons.join('; ')})` : ''}, retrying once...`);
+                result = await cli.Run(args, { stream: true });
+            }
+        }
+
         // install-modules fails when every requested module is already installed
         if (result.exitCode !== 0 && args[0] === 'install-modules' && `${result.stdout}${result.stderr}`.includes('No modules found to install')) {
             this.logger.info('The requested modules are already installed.');
@@ -368,7 +387,7 @@ export class UnityInstaller {
      * Only the default folder is moved; a folder chosen with --install-path or the CLI stays.
      */
     private async useRoomyInstallDrive(cli: UnityCli, requestedModules: string[], moduleInfo: CliModuleInfo[] | undefined): Promise<void> {
-        if (process.platform !== 'win32') {
+        if (process.platform !== 'win32' || this.installPathChosen) {
             return;
         }
 
