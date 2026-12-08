@@ -40,11 +40,42 @@ const LINUX_EDITOR_DEPENDENCIES_SCRIPT = `#!/bin/sh
 set -e
 # an Ubuntu jammy source only works on Ubuntu; a Debian or other apt host would break its own apt-get update
 if grep -qs '^ID=ubuntu$' /etc/os-release; then
-  if [ ! -f /etc/apt/sources.list.d/jammy.list ]; then
-    echo "deb https://archive.ubuntu.com/ubuntu jammy main universe" > /etc/apt/sources.list.d/jammy.list
+  # a host that already lists jammy (Ubuntu 22.04, or an earlier run) gets no second entry, which apt would reject
+  # if its Signed-By differed from the existing one
+  if ! grep -qsE '^[^#]*[[:space:]]jammy([[:space:]]|$)' /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; then
+    # the host's own Ubuntu mirror also carries jammy and sits next to the runner, where archive.ubuntu.com has taken
+    # a minute per request and run past the apt-get update limit. Only an Ubuntu archive (a URL ending in /ubuntu)
+    # serves jammy, so other repositories are passed over, and the security mirror gives way to the main one. GitHub's
+    # runners list their mirrors in a file (mirror+file:), which is reused as it is, keeping apt's fallback between them
+    mirror=""
+    for uri in $( { sed -n 's/^URIs://p' /etc/apt/sources.list.d/*.sources; sed -n 's/^deb[[:space:]]//p' /etc/apt/sources.list /etc/apt/sources.list.d/*.list; } 2> /dev/null | tr ' \\t' '\\n\\n' | grep -v security); do
+      case "$uri" in
+        mirror+file:/*)
+          if grep -qsE '^https?://[^[:space:]]+/ubuntu/?([[:space:]]|$)' "\${uri#mirror+file:}"; then
+            mirror="$uri"
+            break
+          fi
+          ;;
+        http://*/ubuntu|http://*/ubuntu/|https://*/ubuntu|https://*/ubuntu/)
+          mirror="$uri"
+          break
+          ;;
+      esac
+    done
+    if [ -z "$mirror" ]; then
+      mirror="https://archive.ubuntu.com/ubuntu"
+    fi
+    keyring=/usr/share/keyrings/ubuntu-archive-keyring.gpg
+    options=""
+    if [ -f "$keyring" ]; then
+      options="[signed-by=$keyring] "
+    fi
+    echo "deb $options$mirror jammy main universe" > /etc/apt/sources.list.d/jammy.list
   fi
-  # jammy only supplies packages the host release lacks; it never replaces the host's own packages
-  printf 'Package: *\\nPin: release n=jammy\\nPin-Priority: 100\\n' > /etc/apt/preferences.d/unity-cli-jammy
+  if [ -f /etc/apt/sources.list.d/jammy.list ]; then
+    # jammy only supplies packages the host release lacks; it never replaces the host's own packages
+    printf 'Package: *\\nPin: release n=jammy\\nPin-Priority: 100\\n' > /etc/apt/preferences.d/unity-cli-jammy
+  fi
 fi
 export DEBIAN_FRONTEND=noninteractive
 # a stalled mirror must not hold the job: apt retries slow requests, and each step has a hard limit
