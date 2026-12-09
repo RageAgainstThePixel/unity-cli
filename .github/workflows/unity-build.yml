@@ -614,7 +614,8 @@ jobs:
             pkill -f GradleDaemon || true
           fi
           sleep 2
-          exit 0      - uses: actions/cache/save@v6
+          exit 0
+      - uses: actions/cache/save@v6
         # only a build that passed saves, and only when the exact key was not restored
         if: ${{ success() && steps.gradle-cache.outcome == 'success' && steps.gradle-cache.outputs.cache-hit != 'true' }}
         continue-on-error: true

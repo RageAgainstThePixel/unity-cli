@@ -135,7 +135,8 @@ jobs:
           echo "::endgroup::"
           echo "::group::unity editors module list ${UNITY_EDITOR_VERSION} --architecture ${arch} --json"
           unity editors module list "${UNITY_EDITOR_VERSION}" --architecture "${arch}" --json --no-banner | head -c 6000 || true
-          echo "::endgroup::"      - name: Verify the install
+          echo "::endgroup::"
+      - name: Verify the install
         run: |
           echo "UNITY_EDITOR_PATH: ${UNITY_EDITOR_PATH:-}"
           echo "UNITY_EDITOR_VERSION: ${UNITY_EDITOR_VERSION:-}"
