@@ -151,3 +151,31 @@ export function ChooseInstallRoot(
 
     return best ? { installPath: path.win32.join(best.root, 'Unity', 'Hub', 'Editor'), currentFree, chosenFree: best.free } : undefined;
 }
+
+/** Reads and writes the official CLI's global install path. */
+export interface InstallPathStore {
+    get(): Promise<string>;
+    set(installPath: string): Promise<void>;
+}
+
+/**
+ * Runs an action with the global install path switched, and puts the original back afterwards, also when the action
+ * fails. The path is only restored when this call changed it.
+ * @param store Reads and writes the install path.
+ * @param original The path to restore.
+ * @param temporary The path to run the action with.
+ * @param action What runs with the temporary path.
+ * @param warn Reports a path that could not be restored, which does not hide the action's own result.
+ */
+export async function RunWithInstallPath<T>(store: InstallPathStore, original: string, temporary: string, action: () => Promise<T>, warn: (message: string) => void): Promise<T> {
+    try {
+        await store.set(temporary);
+        return await action();
+    } finally {
+        try {
+            await store.set(original);
+        } catch (error) {
+            warn(`Could not restore the Unity Hub install path to ${original} (it is still ${temporary}): ${error}. Set it back with: unity editors install-path --set "${original}"`);
+        }
+    }
+}

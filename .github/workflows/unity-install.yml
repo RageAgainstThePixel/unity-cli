@@ -111,7 +111,31 @@ jobs:
         with:
           path: ${{ runner.temp }}/apt-packages
           key: ${{ steps.linux-packages.outputs.key }}
-      - name: Verify the install
+      # the editor may sit on another drive than the Hub's install path, and the user's install path must be back as it was
+      - name: Check the install path and the editor lookup
+        run: |
+          set -euo pipefail
+          install_path="$(unity install-path --get --json --no-banner)"
+          echo "${install_path}"
+          editor_lookup="$(unity editors path "${UNITY_EDITOR_VERSION}" --json --no-banner)"
+          echo "${editor_lookup}"
+          if echo "${install_path}" | grep -qiE '"path": *"[D-Zd-z]:'; then
+            echo "::error::The Unity Hub install path was left on another drive"
+            exit 1
+          fi
+          if ! echo "${editor_lookup}" | grep -q '"success": *true'; then
+            echo "::error::The CLI does not find the installed editor after the install"
+            exit 1
+          fi
+          # the first look at what `unity modules list` returns on each runner; read by verifyModulesInstalled
+          arch=x86_64
+          if [ "$(uname -m)" = "arm64" ]; then arch=arm64; fi
+          echo "::group::unity modules list ${UNITY_EDITOR_VERSION} --architecture ${arch} --json"
+          unity modules list "${UNITY_EDITOR_VERSION}" --architecture "${arch}" --json --no-banner | head -c 6000 || true
+          echo "::endgroup::"
+          echo "::group::unity editors module list ${UNITY_EDITOR_VERSION} --architecture ${arch} --json"
+          unity editors module list "${UNITY_EDITOR_VERSION}" --architecture "${arch}" --json --no-banner | head -c 6000 || true
+          echo "::endgroup::"      - name: Verify the install
         run: |
           echo "UNITY_EDITOR_PATH: ${UNITY_EDITOR_PATH:-}"
           echo "UNITY_EDITOR_VERSION: ${UNITY_EDITOR_VERSION:-}"

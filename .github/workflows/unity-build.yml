@@ -410,6 +410,8 @@ jobs:
           path: |
             ~/.gradle/caches/modules-2
             ~/.gradle/wrapper
+            !~/.gradle/caches/modules-2/*.lock
+            !~/.gradle/caches/modules-2/gc.properties
           key: ${{ steps.gradle-key.outputs.key }}
           restore-keys: |
             ${{ steps.gradle-key.outputs.restore-key }}
@@ -503,7 +505,7 @@ jobs:
             echo "### Gradle failure probe (${MATRIX_UNITY_VERSION} ${RUNNER_OS})"
             echo ""
             echo "- plugin version in build.gradle: \`${ver:-unknown}\`"
-            echo "- gradle user home: \`${GRADLE_USER_HOME:-$HOME/.gradle}\`, cache hit: \`${GRADLE_CACHE_HIT:-}\`"
+            echo "- gradle user home: \`${GRADLE_USER_HOME:-$HOME/.gradle}\`, cache restored from: \`${GRADLE_CACHE_MATCHED_KEY:-none}\`"
           } >> "${summary}"
           echo "::group::HTTP check of ${url}"
           curl -sSIL --max-time 30 "${url}" 2>&1 | tee "${RUNNER_TEMP}/gradle-probe-curl.txt"
@@ -531,7 +533,7 @@ jobs:
           fi
           exit 0
         env:
-          GRADLE_CACHE_HIT: ${{ steps.gradle-cache.outputs.cache-hit }}
+          GRADLE_CACHE_MATCHED_KEY: ${{ steps.gradle-cache.outputs.cache-matched-key }}
       - name: Verify UTP JSON keys
         if: ${{ steps.verify-project-path.outputs.RUN_BUILD == 'true' }}
         run: node .github/scripts/scan-utp-artifacts.cjs "${GITHUB_WORKSPACE}/utp-artifacts"
@@ -584,7 +586,35 @@ jobs:
           if [ "$marker_found" -ne 0 ]; then
             exit 1
           fi
-      - uses: actions/cache/save@v6
+      # a Gradle daemon that Unity started outlives the build and keeps modules-2.lock open, which fails the cache save's
+      # tar with "Device or resource busy"; stopping is best effort and never changes the result
+      - name: Stop Gradle daemons
+        id: gradle-stop
+        if: ${{ !cancelled() && steps.gradle-cache.outcome == 'success' }}
+        continue-on-error: true
+        timeout-minutes: 3
+        run: |
+          set +e
+          editor_dir="$(dirname "${UNITY_EDITOR_PATH}")"
+          android="${editor_dir}/Data/PlaybackEngines/AndroidPlayer"
+          [ -d "${android}" ] || android="${editor_dir}/../PlaybackEngines/AndroidPlayer"
+          java="${android}/OpenJDK/bin/java"
+          [ -x "${java}" ] || java="${android}/OpenJDK/bin/java.exe"
+          jar="$(ls "${android}"/Tools/gradle/lib/gradle-launcher-*.jar 2> /dev/null | head -n 1)"
+          native() { if command -v cygpath > /dev/null 2>&1; then cygpath -w "$1"; else echo "$1"; fi; }
+          if [ -x "${java}" ] && [ -n "${jar}" ]; then
+            timeout 120 "$(native "${java}")" -classpath "$(native "${jar}")" org.gradle.launcher.GradleMain --stop
+          else
+            echo "Could not find the editor's bundled java or gradle launcher under ${android}"
+          fi
+          if [ "${RUNNER_OS}" = "Windows" ]; then
+            # whatever --stop did not reach: the daemon is a java process that names GradleDaemon on its command line
+            pwsh -NoProfile -NonInteractive -Command "Get-CimInstance Win32_Process -Filter \"Name='java.exe'\" | Where-Object { \$_.CommandLine -match 'GradleDaemon' } | ForEach-Object { Write-Host \"Stopping Gradle daemon \$(\$_.ProcessId)\"; Stop-Process -Id \$_.ProcessId -Force }"
+          else
+            pkill -f GradleDaemon || true
+          fi
+          sleep 2
+          exit 0      - uses: actions/cache/save@v6
         # only a build that passed saves, and only when the exact key was not restored
         if: ${{ success() && steps.gradle-cache.outcome == 'success' && steps.gradle-cache.outputs.cache-hit != 'true' }}
         continue-on-error: true
@@ -592,6 +622,8 @@ jobs:
           path: |
             ~/.gradle/caches/modules-2
             ~/.gradle/wrapper
+            !~/.gradle/caches/modules-2/*.lock
+            !~/.gradle/caches/modules-2/gc.properties
           key: ${{ steps.gradle-key.outputs.key }}
       - name: Print log paths
         if: ${{ matrix.unity-version != 'none' }}

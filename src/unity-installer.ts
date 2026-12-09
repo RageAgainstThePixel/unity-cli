@@ -19,7 +19,7 @@ import { IsPathUnder } from './process-tracker';
 import { ClearExecutableStack } from './elf';
 import { ReportHubLogOnFailure } from './hub-logs';
 import { DefaultHubInstallPath } from './editor-uninstall';
-import { ChooseInstallRoot, CliModuleInfo, EstimateInstallBytes, WindowsDriveRoots } from './install-disk';
+import { ChooseInstallRoot, RunWithInstallPath, CliModuleInfo, EstimateInstallBytes, WindowsDriveRoots } from './install-disk';
 import {
     DownloadFile,
     FetchText,
@@ -287,32 +287,49 @@ export class UnityInstaller {
                 await this.installLinuxDependencies(unityVersion);
             }
 
-            await this.useRoomyInstallDrive(cli, requestedModules, info.moduleInfo);
-            this.logger.ci(`Installing Unity ${unityVersion.toString()}...`);
-            const args = ['install', unityVersion.version];
+            const roomy = await this.chooseRoomyInstallDrive(cli, requestedModules, info.moduleInfo);
+            const install = async (): Promise<string | undefined> => {
+                this.logger.ci(`Installing Unity ${unityVersion.toString()}...`);
+                const args = ['install', unityVersion.version];
 
-            if (unityVersion.changeset) {
-                args.push('--changeset', unityVersion.changeset);
-            }
-
-            args.push('--architecture', unityVersion.architecture.toLowerCase());
-
-            if (requestedModules.length > 0) {
-                for (const module of requestedModules) {
-                    this.logger.ci(`  > with module: ${module}`);
+                if (unityVersion.changeset) {
+                    args.push('--changeset', unityVersion.changeset);
                 }
 
-                args.push('--module', ...requestedModules, '--child-modules');
-            }
+                args.push('--architecture', unityVersion.architecture.toLowerCase());
 
-            args.push('--accept-eula', '--yes');
-            await this.execWithRetry(cli, args);
-            editorPath = await this.findCliEditor(cli, unityVersion);
+                if (requestedModules.length > 0) {
+                    for (const module of requestedModules) {
+                        this.logger.ci(`  > with module: ${module}`);
+                    }
+
+                    args.push('--module', ...requestedModules, '--child-modules');
+                }
+
+                args.push('--accept-eula', '--yes');
+                await this.execWithRetry(cli, args);
+                // found, and registered with the CLI, while the install folder it sits in is still the current one
+                return await this.findCliEditor(cli, unityVersion);
+            };
+
+            if (roomy) {
+                editorPath = await RunWithInstallPath(
+                    { get: () => cli.GetInstallPath(), set: installPath => cli.SetInstallPath(installPath) },
+                    roomy.current,
+                    roomy.installPath,
+                    install,
+                    message => this.logger.warn(message));
+            } else {
+                editorPath = await install();
+            }
 
             if (!editorPath) {
                 throw new Error(`Unity ${unityVersion.toString()} was installed, but its editor could not be found`);
             }
-        } else if (requestedModules.length > 0) {
+
+            if (roomy) {
+                await this.ensureEditorRegistered(cli, unityVersion, editorPath);
+            }        } else if (requestedModules.length > 0) {
             this.logger.ci(`Installing modules for Unity ${unityVersion.toString()}: ${requestedModules.join(', ')}`);
             await this.execWithRetry(cli, [
                 'install-modules',
@@ -338,20 +355,36 @@ export class UnityInstaller {
     }
 
     private async execWithRetry(cli: UnityCli, args: string[], verify?: { version: string; architecture: string; modules: string[] }): Promise<void> {
-        let result = await cli.Run(args, { stream: true });
+        let attempt = 0;
+        let reported: { attempt: number; reasons: string[] } | undefined;
+        const run = async (runArgs: string[]) => {
+            attempt++;
+            return await cli.Run(runArgs, { stream: true });
+        };
+        // the Hub log is printed once for each failed attempt; the reasons are the last attempt's
+        const hubReasons = (): string[] => {
+            if (reported?.attempt !== attempt) {
+                reported = { attempt, reasons: ReportHubLogOnFailure(args[0] ?? 'install') };
+            }
+
+            return reported.reasons;
+        };
+        // downloads that finished are kept, so a retried install does not fetch them again
+        const resumable = (runArgs: string[]) => runArgs[0] === 'install' && !runArgs.includes('--resume') ? [...runArgs, '--resume'] : runArgs;
+        let result = await run(args);
 
         if (RETRYABLE_EXIT_CODES.includes(result.exitCode)) {
             this.logger.warn(`unity ${args[0]} failed with exit code ${result.exitCode}, retrying...`);
-            result = await cli.Run(args[0] === 'install' ? [...args, '--resume'] : args, { stream: true });
+            result = await run(resumable(args));
         }
 
         // INSTALL_FAILED: one item's installer failed. A full disk repeats, so only another failure is tried again
         if (result.exitCode === INSTALL_FAILED_EXIT_CODE && !(args[0] === 'install-modules' && `${result.stdout}${result.stderr}`.includes('No modules found to install'))) {
-            const reasons = ReportHubLogOnFailure(args[0] ?? 'install');
+            const reasons = hubReasons();
 
             if (!reasons.some(reason => DISK_FULL_PATTERN.test(reason))) {
                 this.logger.warn(`unity ${args[0]} failed with exit code ${result.exitCode}${reasons.length > 0 ? ` (${reasons.join('; ')})` : ''}, retrying once...`);
-                result = await cli.Run(args, { stream: true });
+                result = await run(resumable(args));
             }
         }
 
@@ -367,7 +400,7 @@ export class UnityInstaller {
             // a retryable code that outlasts the retry is named as one, so ClassifyFailure marks it for a later rerun
             const retryable = RETRYABLE_EXIT_CODES.includes(result.exitCode) ? 'retryable ' : '';
             // the CLI's own output stops at "INSTALL_FAILED"; the reason is only in its log file
-            const reasons = ReportHubLogOnFailure(args[0] ?? 'install');
+            const reasons = hubReasons();
             const reason = reasons.length > 0 ? `: ${reasons.join('; ')}` : '';
             throw new UnityCliError(`unity ${args.join(' ')} failed with ${retryable}exit code ${result.exitCode}${reason}`, result.exitCode, HasErrorAnnotation(`${result.stdout}\n${result.stderr}`));
         }
@@ -419,37 +452,57 @@ export class UnityInstaller {
     }
 
     /**
-     * Moves editor installs to the drive with room when the default one is too small for this install. A full drive
-     * fails the module installers with "Error happened while executing the installer", and hosted Windows runners keep
-     * about 28 GB free on C:, which an editor with the Android, UWP and Windows modules can use up.
-     * Only the default folder is moved; a folder chosen with --install-path or the CLI stays.
+     * Picks the drive with room when the default one is too small for this install. A full drive fails the module
+     * installers with "Error happened while executing the installer", and hosted Windows runners keep about 28 GB free
+     * on C:, which an editor with the Android, UWP and Windows modules can use up.
+     * The official CLI only installs to its global install path, so the install runs with that path switched and the
+     * caller puts it back afterwards: the user's Hub setting is never left changed. Only the default folder is moved;
+     * a folder chosen with --install-path or the CLI stays.
      */
-    private async useRoomyInstallDrive(cli: UnityCli, requestedModules: string[], moduleInfo: CliModuleInfo[] | undefined): Promise<void> {
+    private async chooseRoomyInstallDrive(cli: UnityCli, requestedModules: string[], moduleInfo: CliModuleInfo[] | undefined): Promise<{ current: string; installPath: string } | undefined> {
         if (process.platform !== 'win32' || this.installPathChosen) {
-            return;
+            return undefined;
         }
 
         try {
             const current = await cli.GetInstallPath();
 
             if (path.resolve(current).toLowerCase() !== path.resolve(DefaultHubInstallPath()).toLowerCase()) {
-                return;
+                return undefined;
             }
 
             const choice = ChooseInstallRoot(current, EstimateInstallBytes(moduleInfo, requestedModules, true), WindowsDriveRoots());
 
             if (!choice) {
-                return;
+                return undefined;
             }
 
             const gb = (bytes: number) => (bytes / (1024 * 1024 * 1024)).toFixed(1);
-            this.logger.info(`${current} has ${gb(choice.currentFree)} GB free, too little for this install. Installing editors to ${choice.installPath} (${gb(choice.chosenFree)} GB free) instead.`);
-            await cli.SetInstallPath(choice.installPath);
+            this.logger.warn(`${current} has ${gb(choice.currentFree)} GB free, too little for this install. Installing to ${choice.installPath} (${gb(choice.chosenFree)} GB free) instead; the Unity Hub install path is put back afterwards.`);
+            return { current, installPath: choice.installPath };
         } catch (error) {
             this.logger.warn(`Could not check the free disk space for the install: ${error}`);
+            return undefined;
         }
     }
 
+    /**
+     * Makes sure the CLI still finds an editor that was installed outside its install path once that path is back.
+     */
+    private async ensureEditorRegistered(cli: UnityCli, unityVersion: UnityVersion, editorPath: string): Promise<void> {
+        const { exitCode, envelope } = await cli.RunJson(['editors', 'path', unityVersion.version]);
+
+        if (exitCode === 0 && envelope?.success !== false && resolveEditorExecutable(FindAbsolutePath(envelope?.data))) {
+            return;
+        }
+
+        this.logger.warn(`The CLI does not list Unity ${unityVersion.version} after the install path was restored, registering ${editorPath}`);
+        const result = await cli.Run(['editors', 'add', editorPath]);
+
+        if (result.exitCode !== 0) {
+            this.logger.warn(`unity editors add exited with code ${result.exitCode}`);
+        }
+    }
     /**
      * Stops on a Unity Security Alert unless it is allowed. The official CLI's own security warning is printed as it
      * is when it has one; otherwise the Unity Releases API label is. Other CLI warnings are logged as warnings.

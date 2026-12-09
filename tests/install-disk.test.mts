@@ -5,6 +5,7 @@ import {
     ChooseInstallRoot,
     EstimateInstallBytes,
     FREE_SPACE_MARGIN_BYTES,
+    RunWithInstallPath,
     SizeToBytes,
     WindowsDriveRoots,
 } from '../dist/install-disk.js';
@@ -64,5 +65,58 @@ describe('ChooseInstallRoot', () => {
 
     it('keeps the current folder when its free space cannot be read', () => {
         assert.equal(ChooseInstallRoot(current, 30 * GIB, ['C:\\', 'D:\\'], () => undefined), undefined);
+    });
+});
+
+describe('RunWithInstallPath', () => {
+    const makeStore = (initial: string, failSetTo?: string) => {
+        const state = { path: initial, sets: [] as string[] };
+        return {
+            state,
+            store: {
+                get: async () => state.path,
+                set: async (value: string) => {
+                    if (value === failSetTo) {
+                        throw new Error('set failed');
+                    }
+
+                    state.sets.push(value);
+                    state.path = value;
+                },
+            },
+        };
+    };
+
+    it('uses the temporary path during the action and restores the original after it', async () => {
+        const { state, store } = makeStore('C:\\Hub');
+        const seen: string[] = [];
+        const result = await RunWithInstallPath(store, 'C:\\Hub', 'D:\\Hub', async () => { seen.push(state.path); return 42; }, () => { });
+        assert.equal(result, 42);
+        assert.deepEqual(seen, ['D:\\Hub']);
+        assert.equal(state.path, 'C:\\Hub');
+        assert.deepEqual(state.sets, ['D:\\Hub', 'C:\\Hub']);
+    });
+
+    it('restores the original when the action fails and rethrows its error', async () => {
+        const { state, store } = makeStore('C:\\Hub');
+        await assert.rejects(RunWithInstallPath(store, 'C:\\Hub', 'D:\\Hub', async () => { throw new Error('boom'); }, () => { }), /boom/);
+        assert.equal(state.path, 'C:\\Hub');
+    });
+
+    it('warns with the command to put it back when the restore fails, without hiding the result', async () => {
+        const { store } = makeStore('C:\\Hub', 'C:\\Hub');
+        const warnings: string[] = [];
+        const result = await RunWithInstallPath(store, 'C:\\Hub', 'D:\\Hub', async () => 'ok', message => warnings.push(message));
+        assert.equal(result, 'ok');
+        assert.equal(warnings.length, 1);
+        assert.match(warnings[0]!, /install-path --set "C:\\Hub"/);
+    });
+
+    it('does not run the action or change anything else when the switch fails, and still tries to restore', async () => {
+        const { state, store } = makeStore('C:\\Hub', 'D:\\Hub');
+        let ran = false;
+        await assert.rejects(RunWithInstallPath(store, 'C:\\Hub', 'D:\\Hub', async () => { ran = true; }, () => { }), /set failed/);
+        assert.equal(ran, false);
+        assert.equal(state.path, 'C:\\Hub');
     });
 });
