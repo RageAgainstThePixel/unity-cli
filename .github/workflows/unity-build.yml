@@ -394,6 +394,26 @@ jobs:
           else
             echo "Skipping build: Unity version $version does not support the build pipeline package (requires 2019.4+)"
           fi
+      # Unity drives Gradle with the default user home (~/.gradle), so resolved plugins and dependencies are cached there;
+      # a row then rarely asks Google Maven or Maven Central for anything. Daemons and build outputs are not cached.
+      - name: Gradle cache key
+        id: gradle-key
+        if: ${{ matrix.build-target == 'Android' && matrix.unity-version != 'none' }}
+        run: |
+          stream="$(echo "${UNITY_EDITOR_VERSION}" | cut -d. -f1,2)"
+          echo "key=gradle-${RUNNER_OS}-${stream}-${UNITY_EDITOR_VERSION}-${MATRIX_BUILD_TARGET}" >> "$GITHUB_OUTPUT"
+          echo "restore-key=gradle-${RUNNER_OS}-${stream}-" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v6
+        id: gradle-cache
+        if: ${{ steps.gradle-key.outcome == 'success' }}
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            ~/.gradle/wrapper
+          key: ${{ steps.gradle-key.outputs.key }}
+          restore-keys: |
+            ${{ steps.gradle-key.outputs.restore-key }}
+            gradle-${{ runner.os }}-
       - name: Update Android Target Sdk Version
         if: ${{ matrix.build-target == 'Android' && matrix.unity-version != 'none' }}
         run: |
@@ -401,22 +421,6 @@ jobs:
           sed -i 's/AndroidTargetSdkVersion: [0-9]*/AndroidTargetSdkVersion: 32/' "${UNITY_PROJECT_PATH}/ProjectSettings/ProjectSettings.asset"
           # ensure android dependencies are installed before UTP/build batches
           unity-cli setup-unity -p "${UNITY_PROJECT_PATH}" -m android
-      - name: Harden Gradle repository access
-        # Gradle gives up on a plugin or dependency after three quick tries; Google Maven and Maven Central fail now and
-        # then (a 429 or a dropped connection), so the Android build tries each fetch longer and waits between tries
-        if: ${{ matrix.build-target == 'Android' && matrix.unity-version != 'none' }}
-        run: |
-          set -euo pipefail
-          mkdir -p "${HOME}/.gradle"
-          {
-            echo 'systemProp.org.gradle.internal.repository.max.tentatives=8'
-            echo 'systemProp.org.gradle.internal.repository.initial.backoff=2000'
-            echo 'systemProp.org.gradle.internal.http.connectionTimeout=60000'
-            echo 'systemProp.org.gradle.internal.http.socketTimeout=60000'
-            # a failed fetch names its repository, status and cause in the build log instead of only "could not resolve"
-            echo 'org.gradle.logging.level=info'
-          } >> "${HOME}/.gradle/gradle.properties"
-          cat "${HOME}/.gradle/gradle.properties"
       - name: Disable WebGL Compression
         # Brotli on the .wasm takes minutes per build and the tests never serve the player, so it only costs job time
         if: ${{ matrix.build-target == 'WebGL' && matrix.unity-version != 'none' }}
@@ -473,6 +477,61 @@ jobs:
           build-args: ${{ matrix.build-args }}
           test-profile: ${{ inputs.utp-test-profile }}
           artifact-name: ${{ steps.artifact-name.outputs.name }}
+      # only when an Android build failed: records why Gradle could not fetch what it needs, and never changes the result
+      - name: Gradle failure probe
+        if: ${{ failure() && matrix.build-target == 'Android' && matrix.unity-version != 'none' }}
+        continue-on-error: true
+        timeout-minutes: 15
+        run: |
+          set +e
+          gradle_dir="${UNITY_PROJECT_PATH}/Library/Bee/Android/Prj/IL2CPP/Gradle"
+          summary="${GITHUB_STEP_SUMMARY:-/dev/null}"
+          if [ ! -f "${gradle_dir}/build.gradle" ]; then
+            echo "No exported Gradle project at ${gradle_dir}"
+            exit 0
+          fi
+          ver="$(sed -nE "s/.*com\.android\.application['\"] *version *['\"]([^'\"]+)['\"].*/\1/p" "${gradle_dir}/build.gradle" | head -n 1)"
+          url="https://dl.google.com/dl/android/maven2/com/android/application/com.android.application.gradle.plugin/${ver}/com.android.application.gradle.plugin-${ver}.pom"
+          editor_dir="$(dirname "${UNITY_EDITOR_PATH}")"
+          android="${editor_dir}/Data/PlaybackEngines/AndroidPlayer"
+          [ -d "${android}" ] || android="${editor_dir}/../PlaybackEngines/AndroidPlayer"
+          java="${android}/OpenJDK/bin/java"
+          [ -x "${java}" ] || java="${android}/OpenJDK/bin/java.exe"
+          jar="$(ls "${android}"/Tools/gradle/lib/gradle-launcher-*.jar 2> /dev/null | head -n 1)"
+          native() { if command -v cygpath > /dev/null 2>&1; then cygpath -w "$1"; else echo "$1"; fi; }
+          {
+            echo "### Gradle failure probe (${MATRIX_UNITY_VERSION} ${RUNNER_OS})"
+            echo ""
+            echo "- plugin version in build.gradle: \`${ver:-unknown}\`"
+            echo "- gradle user home: \`${GRADLE_USER_HOME:-$HOME/.gradle}\`, cache hit: \`${GRADLE_CACHE_HIT:-}\`"
+          } >> "${summary}"
+          echo "::group::HTTP check of ${url}"
+          curl -sSIL --max-time 30 "${url}" 2>&1 | tee "${RUNNER_TEMP}/gradle-probe-curl.txt"
+          echo "::endgroup::"
+          {
+            echo "- marker pom request:"
+            echo '```'
+            grep -E '^(HTTP|server|via|x-)|curl:' "${RUNNER_TEMP}/gradle-probe-curl.txt" | head -n 12
+            echo '```'
+          } >> "${summary}"
+          if [ -x "${java}" ] && [ -n "${jar}" ]; then
+            echo "::group::gradle assembleRelease --info --stacktrace"
+            (cd "${gradle_dir}" && timeout 600 "$(native "${java}")" -classpath "$(native "${jar}")" org.gradle.launcher.GradleMain "-Dorg.gradle.jvmargs=-Xmx4096m" --info --stacktrace assembleRelease) > "${RUNNER_TEMP}/gradle-probe.txt" 2>&1
+            echo "gradle exited with $?"
+            tail -n 400 "${RUNNER_TEMP}/gradle-probe.txt"
+            echo "::endgroup::"
+            {
+              echo "- gradle --info lines that name the failure:"
+              echo '```'
+              grep -E "Could not (GET|HEAD|resolve)|status code|HTTP|UnknownHost|SSLHandshake|timed out|Connection|Caused by|dl\.google\.com|repo\.maven|plugins\.gradle" "${RUNNER_TEMP}/gradle-probe.txt" | cut -c1-300 | head -n 25
+              echo '```'
+            } >> "${summary}"
+          else
+            echo "Could not find the editor's bundled java or gradle launcher under ${android}"
+          fi
+          exit 0
+        env:
+          GRADLE_CACHE_HIT: ${{ steps.gradle-cache.outputs.cache-hit }}
       - name: Verify UTP JSON keys
         if: ${{ steps.verify-project-path.outputs.RUN_BUILD == 'true' }}
         run: node .github/scripts/scan-utp-artifacts.cjs "${GITHUB_WORKSPACE}/utp-artifacts"
@@ -525,6 +584,15 @@ jobs:
           if [ "$marker_found" -ne 0 ]; then
             exit 1
           fi
+      - uses: actions/cache/save@v6
+        # only a build that passed saves, and only when the exact key was not restored
+        if: ${{ success() && steps.gradle-cache.outcome == 'success' && steps.gradle-cache.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            ~/.gradle/wrapper
+          key: ${{ steps.gradle-key.outputs.key }}
       - name: Print log paths
         if: ${{ matrix.unity-version != 'none' }}
         run: |

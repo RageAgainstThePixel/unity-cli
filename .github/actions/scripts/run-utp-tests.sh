@@ -283,32 +283,26 @@ for raw_test in "${tests[@]}"; do
     "${build_cmd[@]}" || build_rc=$?
 
     # il2cpp itself crashes now and then on Linux (exit 139) in the Unity 6.0 and 6.1 editors, with no error in the code
-    # being built; the same build passes when repeated. Gradle also fails now and then fetching its plugins from Google or
-    # Maven Central (a 429 or 5xx, so nothing is resolved). Only those failures are repeated, and the failed attempt's logs
+    # being built; the same build passes when repeated. Only that crash is repeated, and the crashed attempt's logs
     # move aside so they do not count against the scenario.
     for retry in 1 2; do
       if [ "$build_rc" -eq 0 ]; then
         break
       fi
-      crashed_log="$(find "$UNITY_PROJECT_PATH/Builds/Logs" -maxdepth 1 -type f -name "${test_name}-Build-*.log" ! -name '*-utp-json.log' -print0 2>/dev/null | xargs -0 -r grep -l -E 'il2cpp.*Segmentation fault|139 \(Segmentation fault\)|could not resolve plugin artifact|Could not (GET|HEAD|resolve) .*(https?://|com\.android)|Received status code (429|5[0-9][0-9]) from server' 2>/dev/null | head -n 1 || true)"
+      crashed_log="$(find "$UNITY_PROJECT_PATH/Builds/Logs" -maxdepth 1 -type f -name "${test_name}-Build-*.log" ! -name '*-utp-json.log' -print0 2>/dev/null | xargs -0 -r grep -l -E 'il2cpp.*Segmentation fault|139 \(Segmentation fault\)' 2>/dev/null | head -n 1 || true)"
       if [ -z "$crashed_log" ]; then
         break
       fi
-      echo "::warning::${test_name}: the build hit a known transient failure (an il2cpp crash or a Gradle repository fetch); repeating it (retry ${retry} of 2)"
+      echo "::warning::${test_name}: the build hit a known transient failure (an il2cpp crash); repeating it (retry ${retry} of 2)"
       # what the machine looked like, so a repeating crash can be traced to memory, limits or the kernel
       echo "::group::${test_name}: machine state after the failed build"
       free -m 2>/dev/null || true
       ulimit -a 2>/dev/null || true
       df -h / "$UNITY_PROJECT_PATH" 2>/dev/null || true
       (sudo -n dmesg 2>/dev/null | tail -n 25) || true
-      for url in https://dl.google.com/dl/android/maven2/com/android/application/com.android.application.gradle.plugin/9.1.1/com.android.application.gradle.plugin-9.1.1.pom https://plugins.gradle.org/m2/ https://repo.maven.apache.org/maven2/; do
-        echo "${url} -> $(curl -sS -o /dev/null -m 20 -w '%{http_code}' "${url}" 2>&1 || true)"
-      done
       echo "::endgroup::"
       mkdir -p "$UNITY_PROJECT_PATH/Builds/Logs/crashed-attempts"
       find "$UNITY_PROJECT_PATH/Builds/Logs" -maxdepth 1 -type f -name "${test_name}-Build-*" -exec mv -f {} "$UNITY_PROJECT_PATH/Builds/Logs/crashed-attempts/" \;
-      # a rate limit or an outage of the repository outlasts a quick repeat
-      sleep $((retry * 45))
       build_rc=0
       "${build_cmd[@]}" || build_rc=$?
     done
