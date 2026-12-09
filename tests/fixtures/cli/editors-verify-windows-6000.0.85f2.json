@@ -1,0 +1,109 @@
+{
+  "success": true,
+  "command": "editors verify",
+  "data": {
+    "version": "6000.0.85f2",
+    "architecture": "x86_64",
+    "ok": true,
+    "components": [
+      {
+        "component": "editor",
+        "kind": "editor",
+        "status": "ok",
+        "path": "D:\\Unity\\Hub\\Editor\\6000.0.85f2\\Editor\\Unity.exe"
+      },
+      {
+        "component": "android",
+        "kind": "module",
+        "status": "ok",
+        "path": "D:\\Unity\\Hub\\Editor\\6000.0.85f2"
+      },
+      {
+        "component": "android-open-jdk-17.0.18+8",
+        "kind": "module",
+        "status": "ok",
+        "path": "D:\\Unity\\Hub\\Editor\\6000.0.85f2/Editor/Data/PlaybackEngines/AndroidPlayer/OpenJDK"
+      },
+      {
+        "component": "android-sdk-ndk-tools",
+        "kind": "module",
+        "status": "ok",
+        "path": "D:\\Unity\\Hub\\Editor\\6000.0.85f2/Editor/Data/PlaybackEngines/AndroidPlayer/SDK"
+      },
+      {
+        "component": "android-ndk-r27c",
+        "kind": "module",
+        "status": "ok",
+        "path": "D:\\Unity\\Hub\\Editor\\6000.0.85f2/Editor/Data/PlaybackEngines/AndroidPlayer/NDK"
+      },
+      {
+        "component": "cmake-3.22.1",
+        "kind": "module",
+        "status": "ok",
+        "path": "D:\\Unity\\Hub\\Editor\\6000.0.85f2/Editor/Data/PlaybackEngines/AndroidPlayer/SDK/cmake/3.22.1"
+      },
+      {
+        "component": "android-sdk-build-tools-36.0.0",
+        "kind": "module",
+        "status": "ok",
+        "path": "D:\\Unity\\Hub\\Editor\\6000.0.85f2/Editor/Data/PlaybackEngines/AndroidPlayer/SDK/build-tools/36.0.0"
+      },
+      {
+        "component": "android-sdk-platform-tools-37.0.1",
+        "kind": "module",
+        "status": "ok",
+        "path": "D:\\Unity\\Hub\\Editor\\6000.0.85f2/Editor/Data/PlaybackEngines/AndroidPlayer/SDK"
+      },
+      {
+        "component": "android-sdk-platforms-34",
+        "kind": "module",
+        "status": "ok",
+        "path": "D:\\Unity\\Hub\\Editor\\6000.0.85f2/Editor/Data/PlaybackEngines/AndroidPlayer/SDK/platforms"
+      },
+      {
+        "component": "android-sdk-platforms-35",
+        "kind": "module",
+        "status": "ok",
+        "path": "D:\\Unity\\Hub\\Editor\\6000.0.85f2/Editor/Data/PlaybackEngines/AndroidPlayer/SDK/platforms"
+      },
+      {
+        "component": "android-sdk-platforms-36",
+        "kind": "module",
+        "status": "ok",
+        "path": "D:\\Unity\\Hub\\Editor\\6000.0.85f2/Editor/Data/PlaybackEngines/AndroidPlayer/SDK/platforms"
+      },
+      {
+        "component": "android-sdk-platforms-37.0",
+        "kind": "module",
+        "status": "ok",
+        "path": "D:\\Unity\\Hub\\Editor\\6000.0.85f2/Editor/Data/PlaybackEngines/AndroidPlayer/SDK/platforms"
+      },
+      {
+        "component": "android-sdk-command-line-tools-16.0",
+        "kind": "module",
+        "status": "ok",
+        "path": "D:\\Unity\\Hub\\Editor\\6000.0.85f2/Editor/Data/PlaybackEngines/AndroidPlayer/SDK/cmdline-tools/16.0"
+      },
+      {
+        "component": "universal-windows-platform",
+        "kind": "module",
+        "status": "ok",
+        "path": "D:\\Unity\\Hub\\Editor\\6000.0.85f2"
+      },
+      {
+        "component": "windows-il2cpp",
+        "kind": "module",
+        "status": "ok",
+        "path": "D:\\Unity\\Hub\\Editor\\6000.0.85f2"
+      },
+      {
+        "component": "windows-server",
+        "kind": "module",
+        "status": "ok",
+        "path": "D:\\Unity\\Hub\\Editor\\6000.0.85f2"
+      }
+    ]
+  },
+  "errors": [],
+  "warnings": []
+}

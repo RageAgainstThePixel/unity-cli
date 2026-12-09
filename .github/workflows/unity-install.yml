@@ -115,6 +115,12 @@ jobs:
       - name: Check the install path and the editor lookup
         run: |
           set -euo pipefail
+          major="${UNITY_EDITOR_VERSION%%.*}"
+          # editors before 2017 are not installed with the CLI
+          if [ "${major}" -lt 2017 ]; then
+            echo "Unity ${UNITY_EDITOR_VERSION} is not installed with the CLI"
+            exit 0
+          fi
           install_path="$(unity install-path --get --json --no-banner)"
           echo "${install_path}"
           editor_lookup="$(unity editors path "${UNITY_EDITOR_VERSION}" --json --no-banner)"
@@ -127,12 +133,13 @@ jobs:
             echo "::error::The CLI does not find the installed editor after the install"
             exit 1
           fi
-          # what the CLI reports about an installed editor's modules, which verifyModulesInstalled reads
-          for args in "modules --help" "editors module --help" "editors --installed --json" "editors verify ${UNITY_EDITOR_VERSION} --json"; do
-            echo "::group::unity ${args}"
-            unity ${args} --no-banner 2>&1 | head -c 7000 || true
-            echo "::endgroup::"
-          done
+          # every module that was installed is on disk
+          verify="$(unity editors verify "${UNITY_EDITOR_VERSION}" --json --no-banner)"
+          echo "${verify}"
+          if ! echo "${verify}" | grep -q '"ok": *true'; then
+            echo "::error::unity editors verify does not report the install as complete"
+            exit 1
+          fi
       - name: Verify the install
         run: |
           echo "UNITY_EDITOR_PATH: ${UNITY_EDITOR_PATH:-}"

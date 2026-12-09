@@ -19,6 +19,7 @@ import { IsPathUnder } from './process-tracker';
 import { ClearExecutableStack } from './elf';
 import { ReportHubLogOnFailure } from './hub-logs';
 import { DefaultHubInstallPath } from './editor-uninstall';
+import { FindMissingModules } from './editor-verify';
 import { ChooseInstallRoot, RunWithInstallPath, CliModuleInfo, EstimateInstallBytes, WindowsDriveRoots } from './install-disk';
 import {
     DownloadFile,
@@ -407,39 +408,27 @@ export class UnityInstaller {
     }
 
     /**
-     * Fails when the CLI reports a requested module as not installed. `unity modules list` marks each module of an
-     * installed editor; when it gives no such mark, the module state cannot be checked and the install stands.
+     * Fails when the CLI does not report a requested module as installed. `unity editors verify` lists the editor and
+     * each installed module by id with a status; when its result has another shape the modules cannot be checked, which
+     * is warned about and the install stands.
      */
     private async verifyModulesInstalled(cli: UnityCli, verify: { version: string; architecture: string; modules: string[] } | undefined): Promise<void> {
         if (!verify || verify.modules.length === 0) {
             return;
         }
 
-        const { exitCode, envelope } = await cli.RunJson<unknown>(['modules', 'list', verify.version, '--architecture', verify.architecture]);
-        const data = envelope?.data as unknown;
-        const entries = (Array.isArray(data) ? data : (data as { modules?: unknown } | undefined)?.modules) as Record<string, unknown>[] | undefined;
+        const { exitCode, envelope } = await cli.RunJson<unknown>(['editors', 'verify', verify.version, '--architecture', verify.architecture]);
+        const missing = FindMissingModules(envelope?.data, verify.modules);
 
-        if (exitCode !== 0 || !Array.isArray(entries)) {
-            this.logger.debug(`Could not list the modules of Unity ${verify.version} to confirm them (exit code ${exitCode})`);
+        if (missing === undefined) {
+            this.logger.warn(`Could not confirm the modules of Unity ${verify.version} with unity editors verify (exit code ${exitCode}, no component list in its result); trusting the CLI's report that they are installed`);
             return;
-        }
-
-        const missing: string[] = [];
-
-        for (const id of verify.modules) {
-            const entry = entries.find(module => module.id === id);
-            const flag = entry && ['installed', 'isInstalled', 'selected'].map(key => entry[key]).find(value => typeof value === 'boolean');
-
-            if (flag === false) {
-                missing.push(id);
-            }
         }
 
         if (missing.length > 0) {
             throw new UnityCliError(`unity install-modules found nothing to install, but ${missing.join(', ')} ${missing.length > 1 ? 'are' : 'is'} not installed for Unity ${verify.version}`, INSTALL_FAILED_EXIT_CODE, false);
         }
     }
-
     /**
      * Reads a release's modules and warnings with `unity editors info`.
      * @returns The module ids, undefined when they could not be read, and the warnings the CLI returned.
