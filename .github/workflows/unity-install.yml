@@ -127,15 +127,12 @@ jobs:
             echo "::error::The CLI does not find the installed editor after the install"
             exit 1
           fi
-          # the first look at what `unity modules list` returns on each runner; read by verifyModulesInstalled
-          arch=x86_64
-          if [ "$(uname -m)" = "arm64" ]; then arch=arm64; fi
-          echo "::group::unity modules list ${UNITY_EDITOR_VERSION} --architecture ${arch} --json"
-          unity modules list "${UNITY_EDITOR_VERSION}" --architecture "${arch}" --json --no-banner | head -c 6000 || true
-          echo "::endgroup::"
-          echo "::group::unity editors module list ${UNITY_EDITOR_VERSION} --architecture ${arch} --json"
-          unity editors module list "${UNITY_EDITOR_VERSION}" --architecture "${arch}" --json --no-banner | head -c 6000 || true
-          echo "::endgroup::"
+          # what the CLI reports about an installed editor's modules, which verifyModulesInstalled reads
+          for args in "modules --help" "editors module --help" "editors --installed --json" "editors verify ${UNITY_EDITOR_VERSION} --json"; do
+            echo "::group::unity ${args}"
+            unity ${args} --no-banner 2>&1 | head -c 7000 || true
+            echo "::endgroup::"
+          done
       - name: Verify the install
         run: |
           echo "UNITY_EDITOR_PATH: ${UNITY_EDITOR_PATH:-}"
