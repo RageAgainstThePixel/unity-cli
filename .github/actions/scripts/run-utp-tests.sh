@@ -301,6 +301,9 @@ for raw_test in "${tests[@]}"; do
       ulimit -a 2>/dev/null || true
       df -h / "$UNITY_PROJECT_PATH" 2>/dev/null || true
       (sudo -n dmesg 2>/dev/null | tail -n 25) || true
+      for url in https://dl.google.com/dl/android/maven2/com/android/application/com.android.application.gradle.plugin/9.1.1/com.android.application.gradle.plugin-9.1.1.pom https://plugins.gradle.org/m2/ https://repo.maven.apache.org/maven2/; do
+        echo "${url} -> $(curl -sS -o /dev/null -m 20 -w '%{http_code}' "${url}" 2>&1 || true)"
+      done
       echo "::endgroup::"
       mkdir -p "$UNITY_PROJECT_PATH/Builds/Logs/crashed-attempts"
       find "$UNITY_PROJECT_PATH/Builds/Logs" -maxdepth 1 -type f -name "${test_name}-Build-*" -exec mv -f {} "$UNITY_PROJECT_PATH/Builds/Logs/crashed-attempts/" \;

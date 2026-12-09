@@ -413,6 +413,8 @@ jobs:
             echo 'systemProp.org.gradle.internal.repository.initial.backoff=2000'
             echo 'systemProp.org.gradle.internal.http.connectionTimeout=60000'
             echo 'systemProp.org.gradle.internal.http.socketTimeout=60000'
+            # a failed fetch names its repository, status and cause in the build log instead of only "could not resolve"
+            echo 'org.gradle.logging.level=info'
           } >> "${HOME}/.gradle/gradle.properties"
           cat "${HOME}/.gradle/gradle.properties"
       - name: Disable WebGL Compression
