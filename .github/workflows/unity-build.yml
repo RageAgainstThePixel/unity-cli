@@ -401,6 +401,20 @@ jobs:
           sed -i 's/AndroidTargetSdkVersion: [0-9]*/AndroidTargetSdkVersion: 32/' "${UNITY_PROJECT_PATH}/ProjectSettings/ProjectSettings.asset"
           # ensure android dependencies are installed before UTP/build batches
           unity-cli setup-unity -p "${UNITY_PROJECT_PATH}" -m android
+      - name: Harden Gradle repository access
+        # Gradle gives up on a plugin or dependency after three quick tries; Google Maven and Maven Central fail now and
+        # then (a 429 or a dropped connection), so the Android build tries each fetch longer and waits between tries
+        if: ${{ matrix.build-target == 'Android' && matrix.unity-version != 'none' }}
+        run: |
+          set -euo pipefail
+          mkdir -p "${HOME}/.gradle"
+          {
+            echo 'systemProp.org.gradle.internal.repository.max.tentatives=8'
+            echo 'systemProp.org.gradle.internal.repository.initial.backoff=2000'
+            echo 'systemProp.org.gradle.internal.http.connectionTimeout=60000'
+            echo 'systemProp.org.gradle.internal.http.socketTimeout=60000'
+          } >> "${HOME}/.gradle/gradle.properties"
+          cat "${HOME}/.gradle/gradle.properties"
       - name: Disable WebGL Compression
         # Brotli on the .wasm takes minutes per build and the tests never serve the player, so it only costs job time
         if: ${{ matrix.build-target == 'WebGL' && matrix.unity-version != 'none' }}

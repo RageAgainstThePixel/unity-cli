@@ -304,6 +304,8 @@ for raw_test in "${tests[@]}"; do
       echo "::endgroup::"
       mkdir -p "$UNITY_PROJECT_PATH/Builds/Logs/crashed-attempts"
       find "$UNITY_PROJECT_PATH/Builds/Logs" -maxdepth 1 -type f -name "${test_name}-Build-*" -exec mv -f {} "$UNITY_PROJECT_PATH/Builds/Logs/crashed-attempts/" \;
+      # a rate limit or an outage of the repository outlasts a quick repeat
+      sleep $((retry * 45))
       build_rc=0
       "${build_cmd[@]}" || build_rc=$?
     done
