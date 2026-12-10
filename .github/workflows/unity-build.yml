@@ -425,7 +425,7 @@ jobs:
           unity-cli setup-unity -p "${UNITY_PROJECT_PATH}" -m android
       # Maven Central answers runners with 429 now and then, and Gradle ends a module's resolution when any repository it
       # asks errors, even though Google Maven has the artifact. An init script in the Gradle user home, which every Gradle
-      # run reads whatever settings.gradle the editor generates, keeps the Android and Google groups to Google Maven only.
+      # run reads whatever settings.gradle the editor generates, keeps the Android and AndroidX groups to Google Maven only.
       - name: Gradle repository init script
         id: gradle-init
         if: ${{ matrix.build-target == 'Android' && matrix.unity-version != 'none' }}
@@ -434,8 +434,9 @@ jobs:
           gradle_home="${GRADLE_USER_HOME:-${HOME}/.gradle}"
           mkdir -p "${gradle_home}/init.d"
           cat > "${gradle_home}/init.d/unity-ci-repositories.gradle" <<'GRADLE'
-          // Android, Google and AndroidX artifacts only exist on Google Maven: no other repository is asked for them.
-          def googleOnlyGroups = ['com\\.android(\\..*)?', 'com\\.google(\\..*)?', 'androidx(\\..*)?']
+          // Android and AndroidX artifacts only exist on Google Maven: no other repository is asked for them. Other com.google
+          // groups, such as guava and protobuf, are on Maven Central and stay there.
+          def googleOnlyGroups = ['com\\.android(\\..*)?', 'androidx(\\..*)?']
           // Gradle copies a build's plugin repositories into its buildscript as __plugin_repository__<name>, which are not
           // Maven repositories to a script, so Google Maven is told by its address or its name
           def isGoogle = { repo ->
@@ -447,7 +448,7 @@ jobs:
               repositories.all { repo ->
                   if (!isGoogle(repo)) {
                       repo.content { descriptor -> googleOnlyGroups.each { descriptor.excludeGroupByRegex(it) } }
-                      println "unity-ci-repositories: ${owner}: ${repo.name} no longer serves Android, Google or AndroidX groups"
+                      println "unity-ci-repositories: ${owner}: ${repo.name} no longer serves Android or AndroidX groups"
                   }
               }
           }
@@ -499,6 +500,10 @@ jobs:
           fi
           if grep -E 'https?://(repo\.maven\.apache\.org/maven2|repo1\.maven\.org/maven2|plugins\.gradle\.org/m2)/com/android' "${RUNNER_TEMP}/gradle-init-probe.txt"; then
             echo "::error::Gradle asked a repository other than Google Maven for an Android artifact"
+            exit 1
+          fi
+          if grep -E 'Could not (find|resolve)' "${RUNNER_TEMP}/gradle-init-probe.txt" | head -n 10; then
+            echo "::error::Gradle could not resolve the Android plugin with the init script in place"
             exit 1
           fi
           echo "Maven Central and the plugin portal were not asked for com.android artifacts"
