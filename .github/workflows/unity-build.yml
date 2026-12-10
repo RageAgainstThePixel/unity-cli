@@ -423,6 +423,82 @@ jobs:
           sed -i 's/AndroidTargetSdkVersion: [0-9]*/AndroidTargetSdkVersion: 32/' "${UNITY_PROJECT_PATH}/ProjectSettings/ProjectSettings.asset"
           # ensure android dependencies are installed before UTP/build batches
           unity-cli setup-unity -p "${UNITY_PROJECT_PATH}" -m android
+      # Maven Central answers runners with 429 now and then, and Gradle ends a module's resolution when any repository it
+      # asks errors, even though Google Maven has the artifact. An init script in the Gradle user home, which every Gradle
+      # run reads whatever settings.gradle the editor generates, keeps the Android and Google groups to Google Maven only.
+      - name: Gradle repository init script
+        id: gradle-init
+        if: ${{ matrix.build-target == 'Android' && matrix.unity-version != 'none' }}
+        run: |
+          set -euo pipefail
+          gradle_home="${GRADLE_USER_HOME:-${HOME}/.gradle}"
+          mkdir -p "${gradle_home}/init.d"
+          cat > "${gradle_home}/init.d/unity-ci-repositories.gradle" <<'GRADLE'
+          // Android, Google and AndroidX artifacts only exist on Google Maven: no other repository is asked for them.
+          def googleOnlyGroups = ['com\\.android(\\..*)?', 'com\\.google(\\..*)?', 'androidx(\\..*)?']
+          def isGoogle = { repo ->
+              repo instanceof MavenArtifactRepository && repo.url != null && ['dl.google.com', 'maven.google.com'].contains(repo.url.host)
+          }
+          def restrict = { String owner, repositories ->
+              repositories.all { repo ->
+                  if (!isGoogle(repo)) {
+                      repo.content { descriptor -> googleOnlyGroups.each { descriptor.excludeGroupByRegex(it) } }
+                      println "unity-ci-repositories: ${owner}: ${repo.name} no longer serves Android, Google or AndroidX groups"
+                  }
+              }
+          }
+          gradle.settingsEvaluated { settings ->
+              restrict('pluginManagement', settings.pluginManagement.repositories)
+              try {
+                  restrict('dependencyResolutionManagement', settings.dependencyResolutionManagement.repositories)
+              } catch (Throwable ignored) {
+                  // older Gradle versions have no dependencyResolutionManagement
+              }
+          }
+          gradle.allprojects { project ->
+              restrict("${project.path} buildscript", project.buildscript.repositories)
+              restrict("${project.path} repositories", project.repositories)
+          }
+          GRADLE
+          cat "${gradle_home}/init.d/unity-ci-repositories.gradle"
+      # proves the init script is read: a throwaway build asks for the Android plugin with the editor's own Gradle, and
+      # the requests it logs must not include Maven Central or the plugin portal for an Android group
+      - name: Check the Gradle repository init script
+        if: ${{ steps.gradle-init.outcome == 'success' }}
+        timeout-minutes: 10
+        run: |
+          set +e
+          editor_dir="$(dirname "${UNITY_EDITOR_PATH}")"
+          android="${editor_dir}/Data/PlaybackEngines/AndroidPlayer"
+          [ -d "${android}" ] || android="${editor_dir}/../PlaybackEngines/AndroidPlayer"
+          java="${android}/OpenJDK/bin/java"
+          [ -x "${java}" ] || java="${android}/OpenJDK/bin/java.exe"
+          jar="$(ls "${android}"/Tools/gradle/lib/gradle-launcher-*.jar 2> /dev/null | head -n 1)"
+          native() { if command -v cygpath > /dev/null 2>&1; then cygpath -w "$1"; else echo "$1"; fi; }
+          if [ ! -x "${java}" ] || [ -z "${jar}" ]; then
+            echo "::warning::Could not find the editor's bundled java or gradle launcher under ${android}"
+            exit 0
+          fi
+          probe="${RUNNER_TEMP}/gradle-init-probe"
+          mkdir -p "${probe}"
+          printf "pluginManagement { repositories { gradlePluginPortal(); mavenCentral(); google() } }\nrootProject.name = 'probe'\n" > "${probe}/settings.gradle"
+          printf "plugins { id 'com.android.application' version '8.1.0' apply false }\n" > "${probe}/build.gradle"
+          (cd "${probe}" && timeout 300 "$(native "${java}")" -classpath "$(native "${jar}")" org.gradle.launcher.GradleMain --no-daemon --info help) > "${RUNNER_TEMP}/gradle-init-probe.txt" 2>&1
+          echo "gradle exited with $?"
+          echo "::group::requests and init script lines"
+          grep -E 'unity-ci-repositories|https?://(repo\.maven\.apache\.org|plugins\.gradle\.org|repo1\.maven\.org|dl\.google\.com)' "${RUNNER_TEMP}/gradle-init-probe.txt" | cut -c1-260 | head -n 40
+          echo "::endgroup::"
+          if ! grep -q 'unity-ci-repositories' "${RUNNER_TEMP}/gradle-init-probe.txt"; then
+            echo "::error::Gradle did not run the init script from the Gradle user home"
+            tail -n 40 "${RUNNER_TEMP}/gradle-init-probe.txt"
+            exit 1
+          fi
+          if grep -E 'https?://(repo\.maven\.apache\.org/maven2|repo1\.maven\.org/maven2|plugins\.gradle\.org/m2)/com/android' "${RUNNER_TEMP}/gradle-init-probe.txt"; then
+            echo "::error::Gradle asked a repository other than Google Maven for an Android artifact"
+            exit 1
+          fi
+          echo "Maven Central and the plugin portal were not asked for com.android artifacts"
+          exit 0
       - name: Disable WebGL Compression
         # Brotli on the .wasm takes minutes per build and the tests never serve the player, so it only costs job time
         if: ${{ matrix.build-target == 'WebGL' && matrix.unity-version != 'none' }}
