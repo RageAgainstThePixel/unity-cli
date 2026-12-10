@@ -59,17 +59,11 @@ jobs:
           unity-cli --version
       - name: Wait for Free Disk Space
         wait: free-disk-space
-      # the editor's apt packages come from a mirror that has served them at about 40 kB/s, so the .deb files are kept
-      # in the Actions cache: an apt hook copies every package dpkg installs, and a later run puts them back into apt's
-      # archive before setup-unity, so apt finds them already downloaded
+      # the editor's apt packages are kept in the Actions cache; see linux-editor-packages.sh
       - name: Restore Linux editor packages
         id: linux-packages
         if: ${{ runner.os == 'Linux' }}
-        run: |
-          echo "key=unity-linux-packages-${ImageOS}-${ImageVersion}" >> "$GITHUB_OUTPUT"
-          echo "restore-key=unity-linux-packages-${ImageOS}-" >> "$GITHUB_OUTPUT"
-          mkdir -p "${RUNNER_TEMP}/apt-packages"
-          echo "DPkg::Pre-Install-Pkgs {\"xargs -r cp -n -t ${RUNNER_TEMP}/apt-packages/ || true\";};" | sudo tee /etc/apt/apt.conf.d/99unity-cli-keep-packages > /dev/null
+        run: bash .github/actions/scripts/linux-editor-packages.sh prepare
       - uses: actions/cache/restore@v6
         id: linux-packages-cache
         if: ${{ steps.linux-packages.outcome == 'success' }}
@@ -79,31 +73,18 @@ jobs:
           restore-keys: ${{ steps.linux-packages.outputs.restore-key }}
       - name: Seed apt with cached packages
         if: ${{ steps.linux-packages-cache.outputs.cache-matched-key != '' }}
-        run: |
-          count=$(find "${RUNNER_TEMP}/apt-packages" -maxdepth 1 -name '*.deb' | wc -l | tr -d ' ')
-          echo "Restored ${count} cached packages"
-          if [ "${count}" -gt 0 ]; then
-            sudo cp -n "${RUNNER_TEMP}"/apt-packages/*.deb /var/cache/apt/archives/
-          fi
+        run: bash .github/actions/scripts/linux-editor-packages.sh seed
       - name: Install Unity with every target and module
         timeout-minutes: 45
         run: |
           unity-cli upm-install --json
           # streams that only have betas or alphas so far (such as 6000.7 and 7000.0) resolve to those; a stable release wins once there is one
-          unity-cli setup-unity \
-            --unity-version "${MATRIX_UNITY_VERSION}" \
-            --build-targets "${MATRIX_BUILD_TARGETS}" \
-            --modules "${MATRIX_MODULES}" \
-            --channel f,b,a \
-            --json
+          unity-cli setup-unity --unity-version "${MATRIX_UNITY_VERSION}" --build-targets "${MATRIX_BUILD_TARGETS}" --modules "${MATRIX_MODULES}" --channel f,b,a --json
+
       - name: Collect Linux editor packages
         id: linux-packages-collect
         if: ${{ steps.linux-packages.outcome == 'success' && steps.linux-packages-cache.outputs.cache-hit != 'true' }}
-        run: |
-          sudo chown -R "$(id -u):$(id -g)" "${RUNNER_TEMP}/apt-packages"
-          count=$(find "${RUNNER_TEMP}/apt-packages" -maxdepth 1 -name '*.deb' | wc -l | tr -d ' ')
-          echo "Collected ${count} packages"
-          echo "count=${count}" >> "$GITHUB_OUTPUT"
+        run: bash .github/actions/scripts/linux-editor-packages.sh collect
       - uses: actions/cache/save@v6
         # rows run in parallel, so several may try the same key; the first save wins and the rest only warn
         if: ${{ steps.linux-packages-collect.outputs.count > 0 }}
@@ -112,46 +93,5 @@ jobs:
           path: ${{ runner.temp }}/apt-packages
           key: ${{ steps.linux-packages.outputs.key }}
       # the editor may sit on another drive than the Hub's install path, and the user's install path must be back as it was
-      - name: Check the install path and the editor lookup
-        run: |
-          set -euo pipefail
-          major="${UNITY_EDITOR_VERSION%%.*}"
-          # editors before 2017 are not installed with the CLI
-          if [ "${major}" -lt 2017 ]; then
-            echo "Unity ${UNITY_EDITOR_VERSION} is not installed with the CLI"
-            exit 0
-          fi
-          install_path="$(unity install-path --get --json --no-banner)"
-          echo "${install_path}"
-          editor_lookup="$(unity editors path "${UNITY_EDITOR_VERSION}" --json --no-banner)"
-          echo "${editor_lookup}"
-          if echo "${install_path}" | grep -qiE '"path": *"[D-Zd-z]:'; then
-            echo "::error::The Unity Hub install path was left on another drive"
-            exit 1
-          fi
-          if ! echo "${editor_lookup}" | grep -q '"success": *true'; then
-            echo "::error::The CLI does not find the installed editor after the install"
-            exit 1
-          fi
-          # every module that was installed is on disk
-          verify="$(unity editors verify "${UNITY_EDITOR_VERSION}" --json --no-banner)"
-          echo "${verify}"
-          if ! echo "${verify}" | grep -q '"ok": *true'; then
-            echo "::error::unity editors verify does not report the install as complete"
-            exit 1
-          fi
       - name: Verify the install
-        run: |
-          echo "UNITY_EDITOR_PATH: ${UNITY_EDITOR_PATH:-}"
-          echo "UNITY_EDITOR_VERSION: ${UNITY_EDITOR_VERSION:-}"
-          if [ -z "${UNITY_EDITOR_PATH:-}" ] || [ ! -e "${UNITY_EDITOR_PATH}" ]; then
-            echo "::error::The installed editor was not found at '${UNITY_EDITOR_PATH:-}'"
-            exit 1
-          fi
-          {
-            echo "### Installed Unity editor"
-            echo ""
-            echo "- version: \`${UNITY_EDITOR_VERSION:-n/a}\`"
-            echo "- build targets: \`${MATRIX_BUILD_TARGETS}\`"
-            echo "- modules: \`${MATRIX_MODULES}\`"
-          } >> "$GITHUB_STEP_SUMMARY"
+        run: bash .github/actions/scripts/check-install.sh

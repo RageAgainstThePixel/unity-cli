@@ -81,104 +81,14 @@ jobs:
         env:
           # the apt step is not what is under test, and skipping it lets an allowed install reach its download quickly
           UNITY_CLI_LINUX_DEPENDENCIES_INSTALLED: 'true'
-        run: |
-          set -euo pipefail
-          out="$(mktemp)"
-          # prints a captured run with workflow commands paused, so its alerts do not become this job's annotations
-          show() {
-            local token="captured-${RANDOM}${RANDOM}"
-            echo "::stop-commands::${token}"
-            cat "${out}"
-            echo "::${token}::"
-          }
-          fail() { echo "::error::$1"; show; exit 1; }
-          # the whole setup-unity run must stop on the alert, with nothing installed
-          expect_blocked() {
-            if unity-cli setup-unity "$@" > "${out}" 2>&1; then
-              fail "setup-unity $* passed, but its editor has a security alert"
-            fi
-            grep -q 'title=Unity Security Alert' "${out}" || fail "setup-unity $* did not report a Unity Security Alert"
-            # an editor install logs "Installing Unity <version>"; the official CLI's own "Installing Unity CLI" is expected
-            ! grep -Eq 'Installing Unity [0-9]' "${out}" || fail "setup-unity $* started an install before stopping on the alert"
-          }
-          # runs setup-unity in its own process group until it starts installing, then stops it before the download
-          run_until_install() {
-            local version="$1"
-            setsid unity-cli setup-unity --unity-version "${version}" > "${out}" 2>&1 &
-            local pid=$!
-            for _ in $(seq 1 300); do
-              if grep -q "Installing Unity ${version}" "${out}" || ! kill -0 "${pid}" 2> /dev/null; then
-                break
-              fi
-              sleep 1
-            done
-            # unity-cli stops the official CLI's install when it gets SIGTERM; anything left after that is killed
-            kill -TERM -- "-${pid}" 2> /dev/null || true
-            for _ in $(seq 1 60); do
-              kill -0 "${pid}" 2> /dev/null || break
-              sleep 1
-            done
-            kill -KILL -- "-${pid}" 2> /dev/null || true
-            pkill -KILL -f 'unity install' 2> /dev/null || true
-            wait "${pid}" 2> /dev/null || true
-            grep -q "Installing Unity ${version}" "${out}" || fail "setup-unity ${version} did not reach its install"
-          }
-
-          echo "::group::2022.3.62f1 without the opt-in"
-          expect_blocked --unity-version 2022.3.62f1
-          grep -q 'https://unity.com/security/sept-2025-01' "${out}" || fail 'the alert did not name the advisory'
-          grep -Eq 'Patched: 2022\.3\.[0-9]+f[0-9]+' "${out}" || fail 'the alert did not name a patched release'
-          grep -q 'To continue, re-run: unity-cli setup-unity --unity-version 2022.3.62f1 --allow-security-alert (or set UNITY_ALLOW_SECURITY_ALERT=1)' "${out}" || fail 'the alert did not show the command to re-run with the opt-in'
-          show
-          echo "::endgroup::"
-
-          echo "::group::run on a 2022.3.62f1 project without the opt-in"
-          project="$(mktemp -d)"
-          mkdir -p "${project}/ProjectSettings"
-          echo 'm_EditorVersion: 2022.3.62f1' > "${project}/ProjectSettings/ProjectVersion.txt"
-          if env -u UNITY_EDITOR_PATH unity-cli run --unity-project "${project}" -quit > "${out}" 2>&1; then
-            fail 'run passed on a project whose editor has a security alert'
-          fi
-          grep -q 'title=Unity Security Alert' "${out}" || fail 'run did not report a Unity Security Alert'
-          grep -q -- '-quit --allow-security-alert (or set UNITY_ALLOW_SECURITY_ALERT=1)' "${out}" || fail 'run did not show the command to re-run with the opt-in'
-          ! grep -Eq 'Installing Unity [0-9]' "${out}" || fail 'run started an install before stopping on the alert'
-          show
-          echo "::endgroup::"
-
-          echo "::group::5.6.2f1 without the opt-in"
-          expect_blocked --unity-version 5.6.2f1 --changeset 0000000000ab
-          grep -q 'CVE-2017-12939' "${out}" || fail 'the 5.x alert did not list CVE-2017-12939'
-          grep -q 'CVE-2019-9197' "${out}" || fail 'the 5.x alert did not list CVE-2019-9197'
-          show
-          echo "::endgroup::"
-
-          echo "::group::2022.3.62f1 with UNITY_ALLOW_SECURITY_ALERT=1"
-          export UNITY_ALLOW_SECURITY_ALERT=1
-          run_until_install 2022.3.62f1
-          unset UNITY_ALLOW_SECURITY_ALERT
-          grep -q '::warning title=Unity Security Alert' "${out}" || fail 'the allowed alert was not a warning'
-          ! grep -q '::error title=Unity Security Alert' "${out}" || fail 'the allowed alert was still an error'
-          show
-          echo "::endgroup::"
-
-          echo "::group::2022.3.62f3, which has no alert"
-          run_until_install 2022.3.62f3
-          ! grep -q 'Security Alert' "${out}" || fail 'an unlabelled release reported a security alert'
-          show
-          echo "::endgroup::"
+        run: bash .github/actions/scripts/security-alert-checks.sh
       - name: Wait for Free Disk Space
         wait: free-disk-space
-      # the editor's apt packages come from a mirror that has served them at about 40 kB/s, so the .deb files are kept
-      # in the Actions cache: an apt hook copies every package dpkg installs, and a later run puts them back into apt's
-      # archive before setup-unity, so apt finds them already downloaded
+      # the editor's apt packages are kept in the Actions cache; see linux-editor-packages.sh
       - name: Restore Linux editor packages
         id: linux-packages
         if: ${{ runner.os == 'Linux' && matrix.unity-version != 'none' }}
-        run: |
-          echo "key=unity-linux-packages-${ImageOS}-${ImageVersion}" >> "$GITHUB_OUTPUT"
-          echo "restore-key=unity-linux-packages-${ImageOS}-" >> "$GITHUB_OUTPUT"
-          mkdir -p "${RUNNER_TEMP}/apt-packages"
-          echo "DPkg::Pre-Install-Pkgs {\"xargs -r cp -n -t ${RUNNER_TEMP}/apt-packages/ || true\";};" | sudo tee /etc/apt/apt.conf.d/99unity-cli-keep-packages > /dev/null
+        run: bash .github/actions/scripts/linux-editor-packages.sh prepare
       - uses: actions/cache/restore@v6
         id: linux-packages-cache
         if: ${{ steps.linux-packages.outcome == 'success' }}
@@ -188,52 +98,14 @@ jobs:
           restore-keys: ${{ steps.linux-packages.outputs.restore-key }}
       - name: Seed apt with cached packages
         if: ${{ steps.linux-packages-cache.outputs.cache-matched-key != '' }}
-        run: |
-          count=$(find "${RUNNER_TEMP}/apt-packages" -maxdepth 1 -name '*.deb' | wc -l | tr -d ' ')
-          echo "Restored ${count} cached packages"
-          if [ "${count}" -gt 0 ]; then
-            sudo cp -n "${RUNNER_TEMP}"/apt-packages/*.deb /var/cache/apt/archives/
-          fi
+        run: bash .github/actions/scripts/linux-editor-packages.sh seed
       - name: Setup Unity
         timeout-minutes: 30
-        run: |
-          unity-cli upm-install --json
-          UPM_VER=$(unity-cli upm-version | tr -d '\n\r')
-          echo "UPM CLI version: ${UPM_VER}"
-          if ! [[ "${UPM_VER}" =~ ^v[0-9] ]]; then
-            echo "::error::upm-version expected a v-prefixed release (e.g. v9.0.0); got: ${UPM_VER}"
-            exit 1
-          fi
-          if [ "${MATRIX_UNITY_VERSION}" = "none" ]; then
-            # the official CLI installs on first use; license-context needs it and no editor
-            unity-cli license-context
-          else
-            setup_cmd=(
-              unity-cli setup-unity
-              --unity-version "${MATRIX_UNITY_VERSION}"
-              --build-targets "${MATRIX_BUILD_TARGET}"
-              --json
-            )
-            # each row tests the newest build of its stream: a final release still wins once the stream has one,
-            # while streams that only have betas or alphas so far (such as 6000.7 and 7000.0) resolve to those
-            CHANNEL="${MATRIX_CHANNEL:-f,b,a}"
-            CHANGESET="${MATRIX_CHANGESET}"
-            if [ -n "${CHANNEL}" ]; then
-              setup_cmd+=(--channel "${CHANNEL}")
-            fi
-            if [ -n "${CHANGESET}" ]; then
-              setup_cmd+=(--changeset "${CHANGESET}")
-            fi
-            "${setup_cmd[@]}"
-          fi
+        run: bash .github/actions/scripts/setup-unity-row.sh
       - name: Collect Linux editor packages
         id: linux-packages-collect
         if: ${{ steps.linux-packages.outcome == 'success' && steps.linux-packages-cache.outputs.cache-hit != 'true' }}
-        run: |
-          sudo chown -R "$(id -u):$(id -g)" "${RUNNER_TEMP}/apt-packages"
-          count=$(find "${RUNNER_TEMP}/apt-packages" -maxdepth 1 -name '*.deb' | wc -l | tr -d ' ')
-          echo "Collected ${count} packages"
-          echo "count=${count}" >> "$GITHUB_OUTPUT"
+        run: bash .github/actions/scripts/linux-editor-packages.sh collect
       - uses: actions/cache/save@v6
         # rows run in parallel, so several may try the same key; the first save wins and the rest only warn
         if: ${{ steps.linux-packages-collect.outputs.count > 0 }}
@@ -242,36 +114,7 @@ jobs:
           path: ${{ runner.temp }}/apt-packages
           key: ${{ steps.linux-packages.outputs.key }}
       - name: Verify UNITY_CLI_PATH and UNITY_EDITOR_PATH variables
-        run: |
-          echo "UNITY_CLI_PATH: ${UNITY_CLI_PATH}"
-          echo "UNITY_CLI_VERSION: ${UNITY_CLI_VERSION:-}"
-          echo "UNITY_EDITOR_PATH: ${UNITY_EDITOR_PATH}"
-          echo "UNITY_PROJECT_PATH: ${UNITY_PROJECT_PATH}" # Expected to be empty at this point
-          echo "UNITY_EDITOR_VERSION: ${UNITY_EDITOR_VERSION:-}"
-          echo "UNITY_EDITOR_CHANGESET: ${UNITY_EDITOR_CHANGESET:-}"
-          echo "UNITY_EDITOR_CHANNELS: ${UNITY_EDITOR_CHANNELS:-}"
-
-          if [ -z "${UNITY_CLI_PATH}" ]; then
-            echo "::error::UNITY_CLI_PATH is not set"
-            exit 1
-          fi
-          unity --version
-
-          if [ "${MATRIX_UNITY_VERSION}" != "none" ] && [ -z "${UNITY_EDITOR_PATH}" ]; then
-            echo "::error::UNITY_EDITOR_PATH is not set"
-            exit 1
-          fi
-
-          if [ "${MATRIX_UNITY_VERSION}" != "none" ]; then
-            {
-              echo "### Resolved Unity editor"
-              echo ""
-              echo "- version: \`${UNITY_EDITOR_VERSION:-n/a}\`"
-              echo "- changeset: \`${UNITY_EDITOR_CHANGESET:-n/a}\`"
-              echo "- channels: \`${UNITY_EDITOR_CHANNELS:-f}\`"
-              echo "- path: \`${UNITY_EDITOR_PATH:-n/a}\`"
-            } >> "$GITHUB_STEP_SUMMARY"
-          fi
+        run: bash .github/actions/scripts/verify-unity-env.sh
       # macOS and Linux runners all report the same machine identity to Unity, so the license the caller's license job
       # activated once for this run serves every macOS or Linux row; it arrives as an encrypted artifact and is never
       # returned. Without it, or when it no longer fits this machine, the row activates with the account. Windows runners
@@ -290,17 +133,7 @@ jobs:
         continue-on-error: true
         env:
           CI_TOKEN: ${{ secrets.CI_TOKEN }}
-        run: |
-          set -euo pipefail
-          dir="${RUNNER_TEMP}/unity-license"
-          license="${dir}/Unity_lic.ulf"
-          # the key never reaches a command line: openssl reads it from the environment
-          export LICENSE_KEY="${CI_TOKEN}:${GITHUB_RUN_ID}"
-          if ! openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 -in "${dir}/unity-license.enc" -out "${license}" -pass env:LICENSE_KEY; then
-            echo 'Could not decrypt the run license' >&2
-            exit 1
-          fi
-          echo "path=${license}" >> "${GITHUB_OUTPUT}"
+        run: bash .github/actions/scripts/decrypt-run-license.sh
       - name: Activate License
         id: activate-license
         if: ${{ matrix.unity-version != 'none' }}
@@ -309,113 +142,14 @@ jobs:
           # read by activate-license from the environment, so the credentials never sit on a command line
           UNITY_USERNAME: ${{ secrets.UNITY_USERNAME }}
           UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
-        run: |
-          unity-cli license-context
-          major="${UNITY_EDITOR_VERSION%%.*}"
-          # 4.x and 5.x editors need their own license version, so they always activate with the account
-          if [ "${RUNNER_OS}" = "Windows" ] || [ "${major}" -lt 2017 ]; then
-            unset UNITY_LICENSE
-          fi
-          # activate-license writes license-source=license-file|account to this step's outputs
-          unity-cli activate-license --license personal
-          rm -rf "${RUNNER_TEMP}/unity-license"
+        run: bash .github/actions/scripts/activate-row-license.sh
       - name: Create Unity Project
         if: ${{ matrix.unity-version != 'none' }}
-        run: |
-          project_root="${GITHUB_WORKSPACE}"
-          project_path="${project_root}/Unity Project"
-          major="${UNITY_EDITOR_VERSION%%.*}"
-          # project templates start with 2019; older editors create an empty project
-          create_project() {
-            if [ "${major}" -ge 2019 ]; then
-              arch="x86_64"
-              if [ "${RUNNER_ARCH}" = "ARM64" ] && [ "${major}" -ge 2021 ]; then
-                arch="arm64"
-              fi
-              unity projects create "Unity Project" --path "${project_root}" --editor-version "${UNITY_EDITOR_VERSION}" --architecture "${arch}" --template "${template}" --no-cloud
-            else
-              unity-cli run --unity-editor "${UNITY_EDITOR_PATH}" -quit -createProject "${project_path}"
-            fi
-          }
-          # prefer the built-in 3D template like v3 did; the CLI's "3d" means URP, which older editors don't offer
-          template="3d"
-          if [ "${major}" -ge 2019 ]; then
-            # CLI 1.0.0-beta.15 and newer list templates with `unity templates --editor-version`; older ones need `unity templates list --editor`
-            templates_json="$(unity templates --editor-version "${UNITY_EDITOR_VERSION}" --json || unity templates list --editor "${UNITY_EDITOR_VERSION}" --json || true)"
-            echo "${templates_json}"
-            template="$(printf '%s' "${templates_json}" | node -e '
-              let input = ""; process.stdin.on("data", c => input += c).on("end", () => {
-                let names = [];
-                try { const data = JSON.parse(input).data; names = ((Array.isArray(data) ? data : data && data.items) || []).map(t => t.name || t.id).filter(Boolean); } catch {}
-                const preferred = ["com.unity.template.3d", "com.unity.template.3d-cross-platform", "com.unity.template.universal", "com.unity.template.urp-blank"];
-                // without a list, editors before 2022 still offer the built-in 3D template but not URP
-                process.stdout.write(preferred.find(p => names.includes(p)) || (Number(process.argv[1]) < 2022 ? "com.unity.template.3d" : "3d"));
-              });' "${major}")"
-            echo "Using project template: ${template}"
-          fi
-          create_rc=1
-          for attempt in 1 2 3; do
-            echo "Create Unity Project attempt ${attempt}/3"
-            if create_project; then
-              create_rc=0
-              break
-            fi
-            rm -rf "${project_path}"
-            if [ "$attempt" -lt 3 ]; then
-              echo "::warning::Creating the project failed on attempt ${attempt}; retrying after short backoff"
-              sleep 10
-            fi
-          done
-          if [ "$create_rc" -ne 0 ]; then
-            echo "::error::Failed to create Unity project after 3 attempts"
-            exit 1
-          fi
-          echo "UNITY_PROJECT_PATH=${project_path}" >> "$GITHUB_ENV"
+        run: bash .github/actions/scripts/create-unity-project.sh
       - name: Verify UNITY_PROJECT_PATH variable
         if: ${{ matrix.unity-version != 'none' }}
         id: verify-project-path
-        run: |
-          if [ -z "${UNITY_PROJECT_PATH}" ]; then
-            echo "::error::UNITY_PROJECT_PATH is not set"
-            exit 1
-          fi
-          # check if the project can be built. Only Unity 2019.4+ and newer majors support the build pipeline package
-          version="${MATRIX_UNITY_VERSION}"
-          # extract major and minor (minor may be empty if version is just '2019' etc.)
-          major=$(echo "$version" | cut -d'.' -f1)
-          minor=$(echo "$version" | cut -d'.' -f2)
-          if [ -z "$minor" ]; then
-            minor=0
-          fi
-          # numeric comparison: enable build for major >= 2019
-          if [ "$major" -ge 2019 ]; then
-            echo "Proceeding with build for Unity version $version"
-            echo "RUN_BUILD=true" >> $GITHUB_OUTPUT
-          else
-            echo "Skipping build: Unity version $version does not support the build pipeline package (requires 2019.4+)"
-          fi
-      # Unity drives Gradle with the default user home (~/.gradle), so resolved plugins and dependencies are cached there;
-      # a row then rarely asks Google Maven or Maven Central for anything. Daemons and build outputs are not cached.
-      - name: Gradle cache key
-        id: gradle-key
-        if: ${{ matrix.build-target == 'Android' && matrix.unity-version != 'none' }}
-        run: |
-          stream="$(echo "${UNITY_EDITOR_VERSION}" | cut -d. -f1,2)"
-          echo "key=gradle-${RUNNER_OS}-${stream}-${UNITY_EDITOR_VERSION}-${MATRIX_BUILD_TARGET}" >> "$GITHUB_OUTPUT"
-          echo "restore-key=gradle-${RUNNER_OS}-${stream}-" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache/restore@v6
-        id: gradle-cache
-        if: ${{ steps.gradle-key.outcome == 'success' }}
-        with:
-          path: |
-            ~/.gradle/caches/modules-2
-            ~/.gradle/wrapper
-            !~/.gradle/caches/modules-2/*.lock
-            !~/.gradle/caches/modules-2/gc.properties
-          key: ${{ steps.gradle-key.outputs.key }}
-          restore-keys: |
-            ${{ steps.gradle-key.outputs.restore-key }}
-            gradle-${{ runner.os }}-
+        run: bash .github/actions/scripts/check-build-support.sh
       - name: Update Android Target Sdk Version
         if: ${{ matrix.build-target == 'Android' && matrix.unity-version != 'none' }}
         run: |
@@ -423,138 +157,15 @@ jobs:
           sed -i 's/AndroidTargetSdkVersion: [0-9]*/AndroidTargetSdkVersion: 32/' "${UNITY_PROJECT_PATH}/ProjectSettings/ProjectSettings.asset"
           # ensure android dependencies are installed before UTP/build batches
           unity-cli setup-unity -p "${UNITY_PROJECT_PATH}" -m android
-      # Maven Central answers runners with 429 now and then, and Gradle ends a module's resolution when any repository it
-      # asks errors, even though Google Maven has the artifact. An init script in the Gradle user home, which every Gradle
-      # run reads whatever settings.gradle the editor generates, keeps the Android and AndroidX groups to Google Maven only.
-      - name: Gradle repository init script
-        id: gradle-init
-        if: ${{ matrix.build-target == 'Android' && matrix.unity-version != 'none' }}
-        run: |
-          set -euo pipefail
-          gradle_home="${GRADLE_USER_HOME:-${HOME}/.gradle}"
-          mkdir -p "${gradle_home}/init.d"
-          cat > "${gradle_home}/init.d/unity-ci-repositories.gradle" <<'GRADLE'
-          // Android and AndroidX artifacts only exist on Google Maven: no other repository is asked for them. Other com.google
-          // groups, such as guava and protobuf, are on Maven Central and stay there.
-          def googleOnlyGroups = ['com\\.android(\\..*)?', 'androidx(\\..*)?']
-          // Gradle copies a build's plugin repositories into its buildscript as __plugin_repository__<name>, which are not
-          // Maven repositories to a script, so Google Maven is told by its address or its name
-          def isGoogle = { repo ->
-              def address = null
-              try { address = repo.url } catch (Throwable ignored) { }
-              (address != null && address.toString().contains('google.com')) || (repo.name != null && repo.name.toLowerCase().endsWith('google'))
-          }
-          def restrict = { String owner, repositories ->
-              repositories.all { repo ->
-                  if (!isGoogle(repo)) {
-                      repo.content { descriptor -> googleOnlyGroups.each { descriptor.excludeGroupByRegex(it) } }
-                      println "unity-ci-repositories: ${owner}: ${repo.name} no longer serves Android or AndroidX groups"
-                  }
-              }
-          }
-          gradle.settingsEvaluated { settings ->
-              restrict('pluginManagement', settings.pluginManagement.repositories)
-              try {
-                  restrict('dependencyResolutionManagement', settings.dependencyResolutionManagement.repositories)
-              } catch (Throwable ignored) {
-                  // older Gradle versions have no dependencyResolutionManagement
-              }
-          }
-          gradle.allprojects { project ->
-              restrict("${project.path} buildscript", project.buildscript.repositories)
-              restrict("${project.path} repositories", project.repositories)
-          }
-          GRADLE
-          cat "${gradle_home}/init.d/unity-ci-repositories.gradle"
-      # proves the init script is read: a throwaway build asks for the Android plugin with the editor's own Gradle, and
-      # the requests it logs must not include Maven Central or the plugin portal for an Android group
-      - name: Check the Gradle repository init script
-        if: ${{ steps.gradle-init.outcome == 'success' }}
-        timeout-minutes: 10
-        run: |
-          set +e
-          editor_dir="$(dirname "${UNITY_EDITOR_PATH}")"
-          android="${editor_dir}/Data/PlaybackEngines/AndroidPlayer"
-          [ -d "${android}" ] || android="${editor_dir}/../PlaybackEngines/AndroidPlayer"
-          java="${android}/OpenJDK/bin/java"
-          [ -x "${java}" ] || java="${android}/OpenJDK/bin/java.exe"
-          jar="$(ls "${android}"/Tools/gradle/lib/gradle-launcher-*.jar 2> /dev/null | head -n 1)"
-          native() { if command -v cygpath > /dev/null 2>&1; then cygpath -w "$1"; else echo "$1"; fi; }
-          if [ ! -x "${java}" ] || [ -z "${jar}" ]; then
-            echo "::warning::Could not find the editor's bundled java or gradle launcher under ${android}"
-            exit 0
-          fi
-          probe="${RUNNER_TEMP}/gradle-init-probe"
-          mkdir -p "${probe}"
-          printf "pluginManagement { repositories { gradlePluginPortal(); mavenCentral(); google() } }\nrootProject.name = 'probe'\n" > "${probe}/settings.gradle"
-          printf "plugins { id 'com.android.application' version '8.1.0' apply false }\n" > "${probe}/build.gradle"
-          (cd "${probe}" && timeout 300 "$(native "${java}")" -classpath "$(native "${jar}")" org.gradle.launcher.GradleMain --no-daemon --info help) > "${RUNNER_TEMP}/gradle-init-probe.txt" 2>&1
-          echo "gradle exited with $?"
-          echo "::group::requests and init script lines"
-          grep -E 'unity-ci-repositories|https?://(repo\.maven\.apache\.org|plugins\.gradle\.org|repo1\.maven\.org|dl\.google\.com)' "${RUNNER_TEMP}/gradle-init-probe.txt" | cut -c1-260 | head -n 40
-          echo "::endgroup::"
-          if ! grep -q 'unity-ci-repositories' "${RUNNER_TEMP}/gradle-init-probe.txt"; then
-            echo "::error::Gradle did not run the init script from the Gradle user home"
-            tail -n 40 "${RUNNER_TEMP}/gradle-init-probe.txt"
-            exit 1
-          fi
-          if grep -E 'https?://(repo\.maven\.apache\.org/maven2|repo1\.maven\.org/maven2|plugins\.gradle\.org/m2)/com/android' "${RUNNER_TEMP}/gradle-init-probe.txt"; then
-            echo "::error::Gradle asked a repository other than Google Maven for an Android artifact"
-            exit 1
-          fi
-          # Maven Central rate limits (429) the other plugin dependencies on a cold cache; the build that follows is the real test
-          if grep -E 'Could not (find|resolve)' "${RUNNER_TEMP}/gradle-init-probe.txt" | head -n 10; then
-            echo "::warning::The probe could not resolve every plugin dependency, which a rate limited Maven Central explains"
-          fi
-          echo "Maven Central and the plugin portal were not asked for com.android artifacts"
-          exit 0
       - name: Disable WebGL Compression
         # Brotli on the .wasm takes minutes per build and the tests never serve the player, so it only costs job time
         if: ${{ matrix.build-target == 'WebGL' && matrix.unity-version != 'none' }}
-        run: |
-          set -euo pipefail
-          path="${UNITY_PROJECT_PATH}/ProjectSettings/ProjectSettings.asset"
-          # 0 is Brotli, 1 is Gzip and 2 is Disabled
-          if grep -Eq '^[[:blank:]]*webGLCompressionFormat:' "${path}"; then
-            # -i with a suffix works with both GNU and BSD sed
-            sed -E -i.bak 's/^([[:blank:]]*)webGLCompressionFormat:.*$/\1webGLCompressionFormat: 2/' "${path}"
-            rm -f "${path}.bak"
-          else
-            # the asset holds only the PlayerSettings document, whose keys sit two spaces in
-            if [ -n "$(tail -c 1 "${path}")" ]; then
-              printf '\n' >> "${path}"
-            fi
-            printf '  webGLCompressionFormat: 2\n' >> "${path}"
-          fi
-          grep 'webGLCompressionFormat' "${path}"
+        run: bash .github/actions/scripts/disable-webgl-compression.sh
       - name: Compute safe artifact name
         id: artifact-name
         env:
           MATRIX_NAME: ${{ matrix.name }}
-        run: |
-          set -euo pipefail
-          unity_version="${MATRIX_UNITY_VERSION}"
-          unity_version="${unity_version//'*'/x}"
-          bt="${MATRIX_BUILD_TARGET}"
-          bt="${bt:-none}"
-          # Per-job slug so parallel matrix rows never collide (name encodes the job-builder row).
-          base="${MATRIX_OS}-${unity_version}-${bt}"
-          ba="${MATRIX_BUILD_ARGS}"
-          if [ -n "${ba}" ]; then
-            if command -v sha256sum >/dev/null 2>&1; then
-              bah=$(printf '%s' "$ba" | sha256sum | awk '{print $1}' | cut -c1-12)
-            else
-              bah=$(printf '%s' "$ba" | shasum -a 256 2>/dev/null | awk '{print $1}' | cut -c1-12)
-            fi
-            base="${base}-ba${bah}"
-          fi
-          mname="${MATRIX_NAME:-}"
-          if [ -n "$mname" ]; then
-            slug=$(printf '%s' "$mname" | sed 's/[^a-zA-Z0-9._-]/_/g' | cut -c1-100)
-            base="${slug}__${base}"
-          fi
-          echo "name=${base}-utp-batch-logs" >> $GITHUB_OUTPUT
-        shell: bash
+        run: bash .github/actions/scripts/utp-artifact-name.sh
       - name: Run Unity UTP test batches
         if: ${{ steps.verify-project-path.outputs.RUN_BUILD == 'true' }}
         uses: ./.github/actions/run-unity-test-batch
@@ -564,169 +175,15 @@ jobs:
           build-args: ${{ matrix.build-args }}
           test-profile: ${{ inputs.utp-test-profile }}
           artifact-name: ${{ steps.artifact-name.outputs.name }}
-      # only when an Android build failed: records why Gradle could not fetch what it needs, and never changes the result
-      - name: Gradle failure probe
-        if: ${{ failure() && matrix.build-target == 'Android' && matrix.unity-version != 'none' }}
-        continue-on-error: true
-        timeout-minutes: 15
-        run: |
-          set +e
-          gradle_dir="${UNITY_PROJECT_PATH}/Library/Bee/Android/Prj/IL2CPP/Gradle"
-          summary="${GITHUB_STEP_SUMMARY:-/dev/null}"
-          if [ ! -f "${gradle_dir}/build.gradle" ]; then
-            echo "No exported Gradle project at ${gradle_dir}"
-            exit 0
-          fi
-          ver="$(sed -nE "s/.*com\.android\.application['\"] *version *['\"]([^'\"]+)['\"].*/\1/p" "${gradle_dir}/build.gradle" | head -n 1)"
-          url="https://dl.google.com/dl/android/maven2/com/android/application/com.android.application.gradle.plugin/${ver}/com.android.application.gradle.plugin-${ver}.pom"
-          editor_dir="$(dirname "${UNITY_EDITOR_PATH}")"
-          android="${editor_dir}/Data/PlaybackEngines/AndroidPlayer"
-          [ -d "${android}" ] || android="${editor_dir}/../PlaybackEngines/AndroidPlayer"
-          java="${android}/OpenJDK/bin/java"
-          [ -x "${java}" ] || java="${android}/OpenJDK/bin/java.exe"
-          jar="$(ls "${android}"/Tools/gradle/lib/gradle-launcher-*.jar 2> /dev/null | head -n 1)"
-          native() { if command -v cygpath > /dev/null 2>&1; then cygpath -w "$1"; else echo "$1"; fi; }
-          {
-            echo "### Gradle failure probe (${MATRIX_UNITY_VERSION} ${RUNNER_OS})"
-            echo ""
-            echo "- plugin version in build.gradle: \`${ver:-unknown}\`"
-            echo "- gradle user home: \`${GRADLE_USER_HOME:-$HOME/.gradle}\`, cache restored from: \`${GRADLE_CACHE_MATCHED_KEY:-none}\`"
-          } >> "${summary}"
-          echo "::group::HTTP check of ${url}"
-          curl -sSIL --max-time 30 "${url}" 2>&1 | tee "${RUNNER_TEMP}/gradle-probe-curl.txt"
-          echo "::endgroup::"
-          {
-            echo "- marker pom request:"
-            echo '```'
-            grep -E '^(HTTP|server|via|x-)|curl:' "${RUNNER_TEMP}/gradle-probe-curl.txt" | head -n 12
-            echo '```'
-          } >> "${summary}"
-          if [ -x "${java}" ] && [ -n "${jar}" ]; then
-            echo "::group::gradle assembleRelease --info --stacktrace"
-            (cd "${gradle_dir}" && timeout 600 "$(native "${java}")" -classpath "$(native "${jar}")" org.gradle.launcher.GradleMain "-Dorg.gradle.jvmargs=-Xmx4096m" --info --stacktrace assembleRelease) > "${RUNNER_TEMP}/gradle-probe.txt" 2>&1
-            echo "gradle exited with $?"
-            tail -n 400 "${RUNNER_TEMP}/gradle-probe.txt"
-            echo "::endgroup::"
-            {
-              echo "- gradle --info lines that name the failure:"
-              echo '```'
-              grep -E "Could not (GET|HEAD|resolve)|status code|HTTP|UnknownHost|SSLHandshake|timed out|Connection|Caused by|dl\.google\.com|repo\.maven|plugins\.gradle" "${RUNNER_TEMP}/gradle-probe.txt" | cut -c1-300 | head -n 25
-              echo '```'
-            } >> "${summary}"
-          else
-            echo "Could not find the editor's bundled java or gradle launcher under ${android}"
-          fi
-          exit 0
-        env:
-          GRADLE_CACHE_MATCHED_KEY: ${{ steps.gradle-cache.outputs.cache-matched-key }}
       - name: Verify UTP JSON keys
         if: ${{ steps.verify-project-path.outputs.RUN_BUILD == 'true' }}
         run: node .github/scripts/scan-utp-artifacts.cjs "${GITHUB_WORKSPACE}/utp-artifacts"
       - name: Guardrail hidden UTP failures
         if: ${{ steps.verify-project-path.outputs.RUN_BUILD == 'true' }}
-        run: |
-          set -euo pipefail
-          # Keep this alternation in sync with hard failures from .github/actions/scripts/run-utp-tests.sh
-          failure_markers='One or more tests did not meet expectations|was expected to succeed but failed|produced UTP errors but was expected to succeed|No \*-utp-json.log artifacts were produced|No UTP scenarios were executed'
-          log_dir="${UNITY_PROJECT_PATH}/Builds/Logs"
-          artifacts_dir="${GITHUB_WORKSPACE}/utp-artifacts"
-
-          marker_found=0
-
-          scan_markers() {
-            local target_dir="$1"
-            if command -v rg >/dev/null 2>&1; then
-              rg -n --no-ignore -S "$failure_markers" "$target_dir"
-            else
-              grep -RInE "$failure_markers" "$target_dir"
-            fi
-          }
-
-          if [ -d "$log_dir" ]; then
-            if scan_markers "$log_dir"; then
-              echo "::error::Hidden UTP failure marker detected in ${log_dir}"
-              marker_found=1
-            fi
-          fi
-
-          if [ -d "$artifacts_dir" ]; then
-            if scan_markers "$artifacts_dir"; then
-              echo "::error::Hidden UTP failure marker detected in ${artifacts_dir}"
-              marker_found=1
-            fi
-          fi
-
-          utp_count=0
-          if [ -d "$log_dir" ]; then
-            utp_count=$(find "$log_dir" -maxdepth 1 -type f -name '*-utp-json.log' 2>/dev/null | wc -l | tr -d ' ')
-          fi
-          if [ "${utp_count:-0}" -eq 0 ] && [ -d "$artifacts_dir" ]; then
-            utp_count=$(find "$artifacts_dir" -type f -name '*-utp-json.log' 2>/dev/null | wc -l | tr -d ' ')
-          fi
-          if [ "${utp_count:-0}" -eq 0 ]; then
-            echo "::error::RUN_BUILD=true but no *-utp-json.log found under Logs or utp-artifacts (possible false-green / harness abort)"
-            exit 1
-          fi
-
-          if [ "$marker_found" -ne 0 ]; then
-            exit 1
-          fi
-      # a Gradle daemon that Unity started outlives the build and keeps modules-2.lock open, which fails the cache save's
-      # tar with "Device or resource busy"; stopping is best effort and never changes the result
-      - name: Stop Gradle daemons
-        id: gradle-stop
-        if: ${{ !cancelled() && steps.gradle-cache.outcome == 'success' }}
-        continue-on-error: true
-        timeout-minutes: 3
-        run: |
-          set +e
-          editor_dir="$(dirname "${UNITY_EDITOR_PATH}")"
-          android="${editor_dir}/Data/PlaybackEngines/AndroidPlayer"
-          [ -d "${android}" ] || android="${editor_dir}/../PlaybackEngines/AndroidPlayer"
-          java="${android}/OpenJDK/bin/java"
-          [ -x "${java}" ] || java="${android}/OpenJDK/bin/java.exe"
-          jar="$(ls "${android}"/Tools/gradle/lib/gradle-launcher-*.jar 2> /dev/null | head -n 1)"
-          native() { if command -v cygpath > /dev/null 2>&1; then cygpath -w "$1"; else echo "$1"; fi; }
-          if [ -x "${java}" ] && [ -n "${jar}" ]; then
-            timeout 120 "$(native "${java}")" -classpath "$(native "${jar}")" org.gradle.launcher.GradleMain --stop
-          else
-            echo "Could not find the editor's bundled java or gradle launcher under ${android}"
-          fi
-          if [ "${RUNNER_OS}" = "Windows" ]; then
-            # whatever --stop did not reach: the daemon is a java process that names GradleDaemon on its command line
-            pwsh -NoProfile -NonInteractive -Command "Get-CimInstance Win32_Process -Filter \"Name='java.exe'\" | Where-Object { \$_.CommandLine -match 'GradleDaemon' } | ForEach-Object { Write-Host \"Stopping Gradle daemon \$(\$_.ProcessId)\"; Stop-Process -Id \$_.ProcessId -Force }"
-          else
-            pkill -f GradleDaemon || true
-          fi
-          sleep 2
-          exit 0
-      - uses: actions/cache/save@v6
-        # only a build that passed saves, and only when the exact key was not restored
-        if: ${{ success() && steps.gradle-cache.outcome == 'success' && steps.gradle-cache.outputs.cache-hit != 'true' }}
-        continue-on-error: true
-        with:
-          path: |
-            ~/.gradle/caches/modules-2
-            ~/.gradle/wrapper
-            !~/.gradle/caches/modules-2/*.lock
-            !~/.gradle/caches/modules-2/gc.properties
-          key: ${{ steps.gradle-key.outputs.key }}
+        run: bash .github/actions/scripts/guard-hidden-utp-failures.sh
       - name: Print log paths
         if: ${{ matrix.unity-version != 'none' }}
-        run: |
-          LICENSING_CLIENT_LOG_PATH=$(unity-cli licensing-client-logs)
-          LICENSING_AUDIT_LOG_PATH=$(unity-cli licensing-audit-logs)
-
-          echo "Licensing Client Log Path: ${LICENSING_CLIENT_LOG_PATH}"
-          echo "Licensing Audit Log Path: ${LICENSING_AUDIT_LOG_PATH}"
-
-          if [ ! -f "${LICENSING_CLIENT_LOG_PATH}" ]; then
-            echo "::error::Licensing Client log file does not exist at ${LICENSING_CLIENT_LOG_PATH}"
-          fi
-
-          if [ ! -f "${LICENSING_AUDIT_LOG_PATH}" ]; then
-            echo "::error::Licensing Audit log file does not exist at ${LICENSING_AUDIT_LOG_PATH}"
-          fi
+        run: bash .github/actions/scripts/print-licensing-logs.sh
       - name: Return License
         # macOS and Linux runners all report the same machine identity to Unity, so jobs share one activation and a
         # return revokes it for every other job; Windows runners are a new machine every job, so only they return
