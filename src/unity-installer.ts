@@ -93,6 +93,19 @@ export DEBIAN_FRONTEND=noninteractive
 # a stalled mirror must not hold the job: apt retries slow requests, and each step has a hard limit
 APT_OPTS="-o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=3 -o DPkg::Lock::Timeout=120"
 timeout 300 apt-get $APT_OPTS update
+# some hosted runners list no Ubuntu archive for their own release (only jammy and Microsoft's packages), so apt has no
+# packages to match jammy's against and the install below cannot be solved; the release's own archive is added then
+codename=$(sed -n 's/^VERSION_CODENAME=//p' /etc/os-release)
+if grep -qs '^ID=ubuntu$' /etc/os-release && [ -n "$codename" ] && [ "$codename" != "jammy" ] && ! apt-cache policy 2> /dev/null | grep -q "o=Ubuntu,.*n=$codename,"; then
+  echo "apt lists no Ubuntu archive for $codename; adding archive.ubuntu.com"
+  keyring=/usr/share/keyrings/ubuntu-archive-keyring.gpg
+  options=""
+  if [ -f "$keyring" ]; then
+    options="[signed-by=$keyring] "
+  fi
+  printf 'deb %shttps://archive.ubuntu.com/ubuntu %s main universe\\ndeb %shttps://archive.ubuntu.com/ubuntu %s-updates main universe\\n' "$options" "$codename" "$options" "$codename" > /etc/apt/sources.list.d/unity-cli-release.list
+  timeout 300 apt-get $APT_OPTS update
+fi
 # without pulseaudio, FMOD logs audio device errors on 2019 and 2020 editors; it pulls in about 38 MB,
 # which the runners' Azure mirror has taken over 10 minutes to serve. Ubuntu 26.04 only ships libxml2.so.16, so libxml2
 # comes from jammy there for the libxml2.so.2 the editor links against
