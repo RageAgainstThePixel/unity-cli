@@ -281,25 +281,8 @@ for raw_test in "${tests[@]}"; do
     fi
 
     "${build_cmd[@]}" || build_rc=$?
-
-    # il2cpp itself crashes now and then on Linux (exit 139) in the Unity 6.0 and 6.1 editors, with no error in the code
-    # being built; the same build passes when repeated. Only that crash is repeated, and the crashed attempt's logs
-    # move aside so they do not count against the scenario.
-    for retry in 1 2; do
-      if [ "$build_rc" -eq 0 ]; then
-        break
-      fi
-      crashed_log="$(find "$UNITY_PROJECT_PATH/Builds/Logs" -maxdepth 1 -type f -name "${test_name}-Build-*.log" ! -name '*-utp-json.log' -print0 2>/dev/null | xargs -0 -r grep -l -E 'il2cpp.*Segmentation fault|139 \(Segmentation fault\)' 2>/dev/null | head -n 1 || true)"
-      if [ -z "$crashed_log" ]; then
-        break
-      fi
-      echo "::warning::${test_name}: il2cpp crashed (segmentation fault); repeating the build (retry ${retry} of 2)"
-      mkdir -p "$UNITY_PROJECT_PATH/Builds/Logs/crashed-attempts"
-      find "$UNITY_PROJECT_PATH/Builds/Logs" -maxdepth 1 -type f -name "${test_name}-Build-*" -exec mv -f {} "$UNITY_PROJECT_PATH/Builds/Logs/crashed-attempts/" \;
-      build_rc=0
-      "${build_cmd[@]}" || build_rc=$?
-    done
   fi
+
   expected=$(expected_status_for "$test_name")
   exp_msg=$(expected_message_for "$test_name")
 
