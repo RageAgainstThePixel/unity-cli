@@ -436,8 +436,12 @@ jobs:
           cat > "${gradle_home}/init.d/unity-ci-repositories.gradle" <<'GRADLE'
           // Android, Google and AndroidX artifacts only exist on Google Maven: no other repository is asked for them.
           def googleOnlyGroups = ['com\\.android(\\..*)?', 'com\\.google(\\..*)?', 'androidx(\\..*)?']
+          // Gradle copies a build's plugin repositories into its buildscript as __plugin_repository__<name>, which are not
+          // Maven repositories to a script, so Google Maven is told by its address or its name
           def isGoogle = { repo ->
-              repo instanceof MavenArtifactRepository && repo.url != null && ['dl.google.com', 'maven.google.com'].contains(repo.url.host)
+              def address = null
+              try { address = repo.url } catch (Throwable ignored) { }
+              (address != null && address.toString().contains('google.com')) || (repo.name != null && repo.name.toLowerCase().endsWith('google'))
           }
           def restrict = { String owner, repositories ->
               repositories.all { repo ->
