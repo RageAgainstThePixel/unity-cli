@@ -41,9 +41,6 @@ const RETRYABLE_EXIT_CODES = [7, 9, 14];
 /** The official CLI's exit code for an install where an item failed (INSTALL_FAILED). */
 const INSTALL_FAILED_EXIT_CODE = 6;
 
-/** Hub log text that names a full disk, which a second try would only repeat. */
-const DISK_FULL_PATTERN = /no space left|not enough (?:disk )?space|ENOSPC|disk (?:is )?full/i;
-
 /**
  * Packages the Unity Linux Editor needs that Ubuntu runners do not ship.
  * Some of them are only in jammy, so its archive is added as a source.
@@ -343,7 +340,8 @@ export class UnityInstaller {
 
             if (roomy) {
                 await this.ensureEditorRegistered(cli, unityVersion, editorPath);
-            }        } else if (requestedModules.length > 0) {
+            }
+        } else if (requestedModules.length > 0) {
             this.logger.ci(`Installing modules for Unity ${unityVersion.toString()}: ${requestedModules.join(', ')}`);
             await this.execWithRetry(cli, [
                 'install-modules',
@@ -369,37 +367,12 @@ export class UnityInstaller {
     }
 
     private async execWithRetry(cli: UnityCli, args: string[], verify?: { version: string; architecture: string; modules: string[] }): Promise<void> {
-        let attempt = 0;
-        let reported: { attempt: number; reasons: string[] } | undefined;
-        const run = async (runArgs: string[]) => {
-            attempt++;
-            return await cli.Run(runArgs, { stream: true });
-        };
-        // the Hub log is printed once for each failed attempt; the reasons are the last attempt's
-        const hubReasons = (): string[] => {
-            if (reported?.attempt !== attempt) {
-                reported = { attempt, reasons: ReportHubLogOnFailure(args[0] ?? 'install') };
-            }
-
-            return reported.reasons;
-        };
-        // downloads that finished are kept, so a retried install does not fetch them again
-        const resumable = (runArgs: string[]) => runArgs[0] === 'install' && !runArgs.includes('--resume') ? [...runArgs, '--resume'] : runArgs;
-        let result = await run(args);
+        let result = await cli.Run(args, { stream: true });
 
         if (RETRYABLE_EXIT_CODES.includes(result.exitCode)) {
             this.logger.warn(`unity ${args[0]} failed with exit code ${result.exitCode}, retrying...`);
-            result = await run(resumable(args));
-        }
-
-        // INSTALL_FAILED: one item's installer failed. A full disk repeats, so only another failure is tried again
-        if (result.exitCode === INSTALL_FAILED_EXIT_CODE && !(args[0] === 'install-modules' && `${result.stdout}${result.stderr}`.includes('No modules found to install'))) {
-            const reasons = hubReasons();
-
-            if (!reasons.some(reason => DISK_FULL_PATTERN.test(reason))) {
-                this.logger.warn(`unity ${args[0]} failed with exit code ${result.exitCode}${reasons.length > 0 ? ` (${reasons.join('; ')})` : ''}, retrying once...`);
-                result = await run(resumable(args));
-            }
+            // downloads that finished are kept, so the retried install does not fetch them again
+            result = await cli.Run(args[0] === 'install' ? [...args, '--resume'] : args, { stream: true });
         }
 
         // install-modules fails when every requested module is already installed
@@ -414,7 +387,7 @@ export class UnityInstaller {
             // a retryable code that outlasts the retry is named as one, so ClassifyFailure marks it for a later rerun
             const retryable = RETRYABLE_EXIT_CODES.includes(result.exitCode) ? 'retryable ' : '';
             // the CLI's own output stops at "INSTALL_FAILED"; the reason is only in its log file
-            const reasons = hubReasons();
+            const reasons = ReportHubLogOnFailure(args[0] ?? 'install');
             const reason = reasons.length > 0 ? `: ${reasons.join('; ')}` : '';
             throw new UnityCliError(`unity ${args.join(' ')} failed with ${retryable}exit code ${result.exitCode}${reason}`, result.exitCode, HasErrorAnnotation(`${result.stdout}\n${result.stderr}`));
         }
@@ -442,6 +415,7 @@ export class UnityInstaller {
             throw new UnityCliError(`unity install-modules found nothing to install, but ${missing.join(', ')} ${missing.length > 1 ? 'are' : 'is'} not installed for Unity ${verify.version}`, INSTALL_FAILED_EXIT_CODE, false);
         }
     }
+
     /**
      * Reads a release's modules and warnings with `unity editors info`.
      * @returns The module ids, undefined when they could not be read, and the warnings the CLI returned.
@@ -505,6 +479,7 @@ export class UnityInstaller {
             this.logger.warn(`unity editors add exited with code ${result.exitCode}`);
         }
     }
+
     /**
      * Stops on a Unity Security Alert unless it is allowed. The official CLI's own security warning is printed as it
      * is when it has one; otherwise the Unity Releases API label is. Other CLI warnings are logged as warnings.

@@ -293,14 +293,7 @@ for raw_test in "${tests[@]}"; do
       if [ -z "$crashed_log" ]; then
         break
       fi
-      echo "::warning::${test_name}: the build hit a known transient failure (an il2cpp crash); repeating it (retry ${retry} of 2)"
-      # what the machine looked like, so a repeating crash can be traced to memory, limits or the kernel
-      echo "::group::${test_name}: machine state after the failed build"
-      free -m 2>/dev/null || true
-      ulimit -a 2>/dev/null || true
-      df -h / "$UNITY_PROJECT_PATH" 2>/dev/null || true
-      (sudo -n dmesg 2>/dev/null | tail -n 25) || true
-      echo "::endgroup::"
+      echo "::warning::${test_name}: il2cpp crashed (segmentation fault); repeating the build (retry ${retry} of 2)"
       mkdir -p "$UNITY_PROJECT_PATH/Builds/Logs/crashed-attempts"
       find "$UNITY_PROJECT_PATH/Builds/Logs" -maxdepth 1 -type f -name "${test_name}-Build-*" -exec mv -f {} "$UNITY_PROJECT_PATH/Builds/Logs/crashed-attempts/" \;
       build_rc=0
