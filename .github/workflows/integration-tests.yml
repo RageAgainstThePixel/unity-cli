@@ -67,6 +67,45 @@ jobs:
     uses: RageAgainstThePixel/workflows/.github/workflows/unity-stream-matrix.yml@main
     with:
       legacy: ${{ inputs.editors == 'legacy' }}
+  # the same targets and modules unity-setup installs for a row, in one call and with no player build
+  install-setup:
+    if: github.event.pull_request.draft == false
+    permissions:
+      contents: read
+    uses: RageAgainstThePixel/workflows/.github/workflows/unity-stream-matrix.yml@main
+    with:
+      legacy: ${{ inputs.editors == 'legacy' }}
+      build-options: ./.github/workflows/install-options.json
+      legacy-build-options: ./.github/workflows/install-options-legacy.json
+      job-name-prefix: Install
+  install:
+    if: ${{ !cancelled() && needs.install-setup.result == 'success' && needs.install-setup.outputs.jobs }}
+    needs: install-setup
+    name: ${{ matrix.jobs.name }}
+    permissions:
+      contents: read
+    strategy:
+      matrix: ${{ fromJSON(needs.install-setup.outputs.jobs) }}
+      fail-fast: false
+    uses: ./.github/workflows/unity-install.yml
+    with:
+      matrix: ${{ toJSON(matrix.jobs.matrix) }}
+      allow-security-alert: ${{ github.event_name == 'schedule' || inputs.editors == 'legacy' }}
+  # fails when the install rows drift from the ones unity-setup tests
+  install-options-sync:
+    if: github.event.pull_request.draft == false
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: .github/
+      - name: Compare with unity-setup
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/actions/scripts/install-options-sync.sh
   # One sign-in per OS for the whole run. macOS and Linux runners share one machine identity, so the license activated
   # here serves every macOS or Linux row of this run, which then needs no sign-in of its own. It is passed on encrypted,
   # because artifacts of a public repository can be downloaded by anyone, and it is never returned: a return would
@@ -102,32 +141,7 @@ jobs:
           # the encryption key comes from a random token, never the account password, so the public artifact gives
           # nobody a way to test password guesses offline
           CI_TOKEN: ${{ secrets.CI_TOKEN }}
-        run: |
-          set -euo pipefail
-          if [ -z "${UNITY_USERNAME}" ] || [ -z "${UNITY_PASSWORD}" ] || [ -z "${CI_TOKEN}" ]; then
-            # pull requests from forks get no secrets; their rows fall back to their own activation
-            echo '::warning::No Unity credentials or CI_TOKEN, so this run has no shared license'
-            exit 0
-          fi
-          unity-cli upm-install --json
-          # activates before anything else installs the licensing client, as a fresh runner without the Hub does
-          # for downstream actions; license-context runs after, only to explain a failure
-          code=0
-          unity-cli activate-license --license personal || code=$?
-          if [ "${code}" -ne 0 ]; then
-            unity-cli license-context || true
-            exit "${code}"
-          fi
-          dir="${RUNNER_TEMP}/unity-license"
-          mkdir -p "${dir}"
-          license_file="$(unity-cli license-file-path)"
-          # the key never reaches a command line: openssl reads it from the environment
-          export LICENSE_KEY="${CI_TOKEN}:${GITHUB_RUN_ID}"
-          if ! openssl enc -aes-256-cbc -pbkdf2 -iter 600000 -salt -in "${license_file}" -out "${dir}/unity-license.enc" -pass env:LICENSE_KEY; then
-            echo 'Could not encrypt the run license' >&2
-            exit 1
-          fi
-          echo "encrypted=true" >> "${GITHUB_OUTPUT}"
+        run: bash .github/actions/scripts/activate-run-license.sh
       - uses: actions/upload-artifact@v7
         if: ${{ steps.activate.outputs.encrypted == 'true' }}
         with:
@@ -167,7 +181,7 @@ jobs:
       utp-test-profile: negative
   # one check per Unity row; failed alpha and beta rows report neutral, and ci-result stays the gate
   row-checks:
-    needs: [setup, validate]
+    needs: [setup, validate, install-setup, install]
     if: ${{ always() && needs.setup.result == 'success' && needs.setup.outputs.jobs }}
     permissions:
       actions: read
@@ -175,31 +189,23 @@ jobs:
     uses: RageAgainstThePixel/workflows/.github/workflows/unity-row-checks.yml@main
   # one check that stands for the whole run, so rows can be regrouped or renamed without touching required checks
   ci-result:
-    needs: [utp-batch-contract, unit-tests, setup, validate, validate-negative-scenarios]
+    needs: [utp-batch-contract, unit-tests, setup, validate, install-setup, install, install-options-sync, validate-negative-scenarios]
     # skipped with the rest on a draft, rather than green with nothing tested
     if: ${{ always() && github.event.pull_request.draft != true }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    permissions: {}
+    permissions:
+      contents: read
     steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: .github/actions/scripts
       - name: Check results
         env:
           RESULTS: ${{ join(needs.*.result, ' ') }}
           SETUP_RESULT: ${{ needs.setup.result }}
           VALIDATE_RESULT: ${{ needs.validate.result }}
-        run: |
-          echo "Job results: ${RESULTS}"
-          for result in ${RESULTS}; do
-            if [ "${result}" = "failure" ] || [ "${result}" = "cancelled" ]; then
-              echo "::error::At least one job ended with ${result}"
-              exit 1
-            fi
-          done
-          # the matrix must actually have run: an empty or skipped matrix would otherwise pass with no tests
-          if [ "${SETUP_RESULT}" != "success" ] || [ "${VALIDATE_RESULT}" != "success" ]; then
-            echo "::error::No Unity rows ran (setup: ${SETUP_RESULT}, validate: ${VALIDATE_RESULT})"
-            exit 1
-          fi
+        run: bash .github/actions/scripts/ci-result.sh
   license-cleanup:
     needs: [license, validate, validate-negative-scenarios]
     if: always()
@@ -207,26 +213,16 @@ jobs:
     timeout-minutes: 5
     permissions:
       actions: write # to delete this run's license artifacts
+      contents: read
     steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: .github/actions/scripts
       - name: Delete the run license
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          if ! ids="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts?per_page=100" --paginate --jq '.artifacts[] | select(.name | startswith("unity-license-")) | .id')"; then
-            echo 'Could not list the run artifacts' >&2
-            exit 1
-          fi
-          count=0
-          for id in ${ids}; do
-            if ! gh api -X DELETE "repos/${GITHUB_REPOSITORY}/actions/artifacts/${id}"; then
-              echo "Could not delete artifact ${id}" >&2
-              exit 1
-            fi
-            count=$((count + 1))
-          done
-          echo "Deleted ${count} license artifacts"
+        run: bash .github/actions/scripts/delete-run-license.sh
   timeline:
     needs: [setup, validate, validate-negative-scenarios]
     if: always()

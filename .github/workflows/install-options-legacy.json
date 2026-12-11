@@ -1,0 +1,61 @@
+{
+  "os": [
+    "ubuntu-latest",
+    "windows-latest",
+    "macos-latest"
+  ],
+  "unity-version": [
+    "4.7.2",
+    "5.6.7f1 (e80cc3114ac1)",
+    "2017.4.40f1",
+    "2018",
+    "2019.x",
+    "2020.*",
+    "2021.3.x",
+    "2022.3.*",
+    "6000.0",
+    "6000.1",
+    "6000.2",
+    "6000.3",
+    "6000.4",
+    "6000.5",
+    "6000.6",
+    "6000.7",
+    "7000.0"
+  ],
+  "include": [
+    {
+      "os": "ubuntu-latest",
+      "build-targets": "StandaloneLinux64, Android, WebGL",
+      "modules": "linux-server"
+    },
+    {
+      "os": "windows-latest",
+      "build-targets": "StandaloneWindows64, Android, WSAPlayer",
+      "modules": "windows-server"
+    },
+    {
+      "os": "macos-latest",
+      "build-targets": "StandaloneOSX Android iOS VisionOS",
+      "modules": "mac-server"
+    }
+  ],
+  "exclude": [
+    {
+      "os": "ubuntu-latest",
+      "unity-version": "5.6.7f1 (e80cc3114ac1)"
+    },
+    {
+      "os": "ubuntu-latest",
+      "unity-version": "4.7.2"
+    },
+    {
+      "os": "windows-latest",
+      "unity-version": "4.7.2"
+    },
+    {
+      "os": "macos-latest",
+      "unity-version": "4.7.2"
+    }
+  ]
+}

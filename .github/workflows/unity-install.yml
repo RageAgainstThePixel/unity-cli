@@ -1,0 +1,97 @@
+name: unity-install
+# Installs exactly what unity-setup installs for a row: every build target and module of its build-options.json in one
+# setup-unity call, with no project and no player build. This is the shape that broke the elevated Windows install, which
+# the one-target build rows never exercised.
+on:
+  workflow_call:
+    inputs:
+      matrix:
+        required: true
+        type: string
+      allow-security-alert:
+        description: Opt in to editors with a Unity Security Alert, for the legacy editor set that tests them on purpose.
+        required: false
+        type: boolean
+        default: false
+jobs:
+  install:
+    name: ${{ matrix.os }} ${{ matrix.build-targets }} ${{ matrix.modules }}
+    runs-on: ${{ matrix.os }}
+    # rows that install the Android module and its SDK get more
+    timeout-minutes: ${{ contains(matrix.build-targets, 'Android') && 60 || 45 }}
+    strategy:
+      matrix: ${{ fromJSON(inputs.matrix) }}
+      fail-fast: false
+    # alpha and beta streams report without gating; unity-stream-matrix flags their rows and unity-row-checks marks them neutral
+    continue-on-error: ${{ matrix.prerelease == true }}
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    env:
+      UNITY_ALLOW_SECURITY_ALERT: ${{ inputs.allow-security-alert && '1' || '' }}
+      # matrix values reach run scripts through the environment, never by expression interpolation
+      MATRIX_UNITY_VERSION: ${{ matrix.unity-version }}
+      MATRIX_BUILD_TARGETS: ${{ matrix.build-targets }}
+      MATRIX_MODULES: ${{ matrix.modules }}
+    steps:
+      # runs alongside checkout and the unity-cli build; the wait before the editor packages joins it
+      - name: Free Disk Space
+        id: free-disk-space
+        background: true
+        if: ${{ matrix.os == 'ubuntu-latest' && (matrix.unity-version != '2018' && matrix.unity-version != '2017.4.40f1') }}
+        uses: endersonmenezes/free-disk-space@8b8cd4e2277836962939a8f3b4ea0ee4bc006156 # v4.0.1
+        with:
+          remove_android: true
+          remove_dotnet: false
+          remove_tool_cache: false
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24.x
+          cache: npm
+      - name: Setup unity-cli
+        run: |
+          npm ci
+          npm run build
+          npm run link
+          unity-cli --version
+      - name: Wait for Free Disk Space
+        wait: free-disk-space
+      # the editor's apt packages are kept in the Actions cache; see linux-editor-packages.sh
+      - name: Restore Linux editor packages
+        id: linux-packages
+        if: ${{ runner.os == 'Linux' }}
+        run: bash .github/actions/scripts/linux-editor-packages.sh prepare
+      - uses: actions/cache/restore@v6
+        id: linux-packages-cache
+        if: ${{ steps.linux-packages.outcome == 'success' }}
+        with:
+          path: ${{ runner.temp }}/apt-packages
+          key: ${{ steps.linux-packages.outputs.key }}
+          restore-keys: ${{ steps.linux-packages.outputs.restore-key }}
+      - name: Seed apt with cached packages
+        if: ${{ steps.linux-packages-cache.outputs.cache-matched-key != '' }}
+        run: bash .github/actions/scripts/linux-editor-packages.sh seed
+      - name: Install Unity with every target and module
+        timeout-minutes: 45
+        run: |
+          unity-cli upm-install --json
+          # streams that only have betas or alphas so far (such as 6000.7 and 7000.0) resolve to those; a stable release wins once there is one
+          unity-cli setup-unity --unity-version "${MATRIX_UNITY_VERSION}" --build-targets "${MATRIX_BUILD_TARGETS}" --modules "${MATRIX_MODULES}" --channel f,b,a --json
+
+      - name: Collect Linux editor packages
+        id: linux-packages-collect
+        if: ${{ steps.linux-packages.outcome == 'success' && steps.linux-packages-cache.outputs.cache-hit != 'true' }}
+        run: bash .github/actions/scripts/linux-editor-packages.sh collect
+      - uses: actions/cache/save@v6
+        # rows run in parallel, so several may try the same key; the first save wins and the rest only warn
+        if: ${{ steps.linux-packages-collect.outputs.count > 0 }}
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/apt-packages
+          key: ${{ steps.linux-packages.outputs.key }}
+      # the editor may sit on another drive than the Hub's install path, and the user's install path must be back as it was
+      - name: Verify the install
+        run: bash .github/actions/scripts/check-install.sh

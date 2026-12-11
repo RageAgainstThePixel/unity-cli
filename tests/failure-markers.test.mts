@@ -1,6 +1,6 @@
 import { afterEach, describe, it, mock } from 'node:test';
 import * as assert from 'node:assert/strict';
-import { ClassifyFailure, FindLicenseExhaustedLine, LICENSE_EXHAUSTED_MARKER, ReportFailure, TRANSIENT_FAILURE_MARKER } from '../dist/failure-markers.js';
+import { ClassifyFailure, FindGradleDownloadLine, FindLicenseExhaustedLine, GRADLE_DOWNLOAD_FAILURE, LICENSE_EXHAUSTED_MARKER, ReportFailure, TRANSIENT_FAILURE_MARKER } from '../dist/failure-markers.js';
 import { Logger } from '../dist/logging.js';
 import { HasErrorAnnotation, UnityCliEnvironment, UnityCliError, UnityCliExitPhrase } from '../dist/unity-cli.js';
 
@@ -19,6 +19,31 @@ describe('FindLicenseExhaustedLine', () => {
     it('finds nothing in ordinary error lines', () => {
         assert.equal(FindLicenseExhaustedLine(["Assets/Foo.cs(2,8): error CS1029: #error: 'Intentional compiler error'", 'download failed: ETIMEDOUT']), undefined);
         assert.equal(FindLicenseExhaustedLine([]), undefined);
+    });
+});
+
+describe('FindGradleDownloadLine', () => {
+    it('carries a gradle plugin resolution failure into the editor failure, so it is marked transient', () => {
+        const line = FindGradleDownloadLine([
+            'FAILURE: Build failed with an exception.',
+            "Plugin [id: 'com.android.application', version: '9.1.1', apply: false] was not found in any of the following sources:",
+            "- Plugin Repositories (could not resolve plugin artifact 'com.android.application:com.android.application.gradle.plugin:9.1.1')",
+        ]);
+
+        assert.equal(line, "- Plugin Repositories (could not resolve plugin artifact 'com.android.application:com.android.application.gradle.plugin:9.1.1')");
+        assert.equal(ClassifyFailure(`Unity failed with exit code 1: ${GRADLE_DOWNLOAD_FAILURE}: ${line}`), TRANSIENT_FAILURE_MARKER);
+    });
+
+    it('marks a maven central 429 transient, not as an exhausted license', () => {
+        const line = FindGradleDownloadLine(['Failed to get resource: GET. [HTTP HTTP/1.1 429 Too Many Requests: https://repo.maven.apache.org/maven2/commons-io/commons-io/2.4/commons-io-2.4.pom)]']);
+
+        assert.ok(line);
+        assert.equal(ClassifyFailure(`Unity failed with exit code 1: ${GRADLE_DOWNLOAD_FAILURE}: ${line}`), TRANSIENT_FAILURE_MARKER);
+    });
+
+    it('finds nothing in ordinary build errors', () => {
+        assert.equal(FindGradleDownloadLine(['CommandInvokationFailure: Gradle build failed.', "Assets/Foo.cs(2,8): error CS1029: #error: 'Intentional compiler error'"]), undefined);
+        assert.equal(FindGradleDownloadLine([]), undefined);
     });
 });
 

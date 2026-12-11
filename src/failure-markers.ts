@@ -15,6 +15,12 @@ const LICENSE_EXHAUSTED_PATTERN = /activations? limit|maximum number of activati
 // a refused connection usually means a wrong host or port, which a rerun repeats, so it is not listed; "retryable exit code"
 // is the installer's network, install-locked or timeout exit after its own retry
 const TRANSIENT_PATTERN = /HTTP 5\d\d|Bad Gateway|Service Unavailable|Gateway Time-?out|ECONNRESET|ECONNABORTED|ETIMEDOUT|EAI_AGAIN|socket hang up|retryable exit code/i;
+// Gradle lines for a dependency download that failed; Maven Central answers shared runner addresses with 429 now and then,
+// and Gradle then fails the whole resolution even when another repository has the artifact
+const GRADLE_DOWNLOAD_PATTERN = /could not resolve plugin artifact|Failed to get resource: (?:GET|HEAD)|Received status code (?:429|5\d\d)|Could not (?:GET|HEAD) '/i;
+
+/** Prefixes the Gradle line a failed run names, so the failure is marked transient rather than by the line's wording. */
+export const GRADLE_DOWNLOAD_FAILURE = 'Gradle could not download a dependency';
 
 /**
  * The marker for a failure a rerun after other jobs finish can clear, if the message names one.
@@ -24,6 +30,11 @@ const TRANSIENT_PATTERN = /HTTP 5\d\d|Bad Gateway|Service Unavailable|Gateway Ti
 export function ClassifyFailure(message: string): string | undefined {
     // only classify the final failure, not an earlier CLI error appended as context after a fallback
     const primary = message.split('\nBefore the fallback:')[0] ?? message;
+
+    // ahead of the license check, whose "429 too many requests" a Gradle line can also contain
+    if (primary.includes(GRADLE_DOWNLOAD_FAILURE)) {
+        return TRANSIENT_FAILURE_MARKER;
+    }
 
     if (LICENSE_EXHAUSTED_PATTERN.test(primary)) {
         return LICENSE_EXHAUSTED_MARKER;
@@ -45,6 +56,16 @@ export function ClassifyFailure(message: string): string | undefined {
  */
 export function FindLicenseExhaustedLine(lines: readonly string[]): string | undefined {
     return lines.map(line => line.trim()).find(line => ClassifyFailure(line) === LICENSE_EXHAUSTED_MARKER);
+}
+
+/**
+ * The first line that names a Gradle dependency download that failed, such as "could not resolve plugin artifact" in
+ * the Editor log of an Android build, so the error that ends the run can carry it.
+ * @param lines The lines to look through.
+ * @returns The line, trimmed, or undefined when none names one.
+ */
+export function FindGradleDownloadLine(lines: readonly string[]): string | undefined {
+    return lines.map(line => line.trim()).find(line => GRADLE_DOWNLOAD_PATTERN.test(line));
 }
 
 /**
