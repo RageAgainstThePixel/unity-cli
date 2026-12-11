@@ -157,19 +157,6 @@ jobs:
           sed -i 's/AndroidTargetSdkVersion: [0-9]*/AndroidTargetSdkVersion: 32/' "${UNITY_PROJECT_PATH}/ProjectSettings/ProjectSettings.asset"
           # ensure android dependencies are installed before UTP/build batches
           unity-cli setup-unity -p "${UNITY_PROJECT_PATH}" -m android
-      # every runner starts with an empty Gradle user home (~/.gradle, which Unity's Gradle uses), so without this each
-      # Android row fetches the Android Gradle plugin and its dependencies again, and Maven Central rate limits the
-      # shared runner addresses with 429, which fails the build; the key follows the editor, which pins the plugin version
-      - uses: actions/cache/restore@v6
-        id: gradle-cache
-        if: ${{ matrix.build-target == 'Android' && steps.verify-project-path.outputs.RUN_BUILD == 'true' }}
-        with:
-          path: |
-            ~/.gradle/caches/modules-2
-            !~/.gradle/caches/modules-2/*.lock
-            !~/.gradle/caches/modules-2/gc.properties
-          key: gradle-${{ runner.os }}-${{ env.UNITY_EDITOR_VERSION }}
-          restore-keys: gradle-${{ runner.os }}-
       - name: Disable WebGL Compression
         # Brotli on the .wasm takes minutes per build and the tests never serve the player, so it only costs job time
         if: ${{ matrix.build-target == 'WebGL' && matrix.unity-version != 'none' }}
@@ -180,7 +167,6 @@ jobs:
           MATRIX_NAME: ${{ matrix.name }}
         run: bash .github/actions/scripts/utp-artifact-name.sh
       - name: Run Unity UTP test batches
-        id: utp-tests
         if: ${{ steps.verify-project-path.outputs.RUN_BUILD == 'true' }}
         uses: ./.github/actions/run-unity-test-batch
         with:
@@ -189,22 +175,6 @@ jobs:
           build-args: ${{ matrix.build-args }}
           test-profile: ${{ inputs.utp-test-profile }}
           artifact-name: ${{ steps.artifact-name.outputs.name }}
-      # saved only after the builds passed, so the cache holds everything they resolved; parallel rows of one editor
-      # race for the key, the first save wins and the rest only warn
-      - name: Stop the Gradle daemon
-        # on Windows the editor's Gradle daemon keeps modules-2.lock open, which fails the cache archive
-        if: ${{ runner.os == 'Windows' && steps.gradle-cache.outcome == 'success' && steps.gradle-cache.outputs.cache-hit != 'true' && steps.utp-tests.outcome == 'success' }}
-        shell: pwsh
-        run: Get-CimInstance Win32_Process -Filter "Name = 'java.exe'" | Where-Object CommandLine -like '*GradleDaemon*' | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
-      - uses: actions/cache/save@v6
-        if: ${{ steps.gradle-cache.outcome == 'success' && steps.gradle-cache.outputs.cache-hit != 'true' && steps.utp-tests.outcome == 'success' }}
-        continue-on-error: true
-        with:
-          path: |
-            ~/.gradle/caches/modules-2
-            !~/.gradle/caches/modules-2/*.lock
-            !~/.gradle/caches/modules-2/gc.properties
-          key: ${{ steps.gradle-cache.outputs.cache-primary-key }}
       - name: Verify UTP JSON keys
         if: ${{ steps.verify-project-path.outputs.RUN_BUILD == 'true' }}
         run: node .github/scripts/scan-utp-artifacts.cjs "${GITHUB_WORKSPACE}/utp-artifacts"
