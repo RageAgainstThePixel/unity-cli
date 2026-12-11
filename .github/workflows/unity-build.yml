@@ -191,6 +191,11 @@ jobs:
           artifact-name: ${{ steps.artifact-name.outputs.name }}
       # saved only after the builds passed, so the cache holds everything they resolved; parallel rows of one editor
       # race for the key, the first save wins and the rest only warn
+      - name: Stop the Gradle daemon
+        # on Windows the editor's Gradle daemon keeps modules-2.lock open, which fails the cache archive
+        if: ${{ runner.os == 'Windows' && steps.gradle-cache.outcome == 'success' && steps.gradle-cache.outputs.cache-hit != 'true' && steps.utp-tests.outcome == 'success' }}
+        shell: pwsh
+        run: Get-CimInstance Win32_Process -Filter "Name = 'java.exe'" | Where-Object CommandLine -like '*GradleDaemon*' | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
       - uses: actions/cache/save@v6
         if: ${{ steps.gradle-cache.outcome == 'success' && steps.gradle-cache.outputs.cache-hit != 'true' && steps.utp-tests.outcome == 'success' }}
         continue-on-error: true
