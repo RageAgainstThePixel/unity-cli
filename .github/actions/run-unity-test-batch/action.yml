@@ -65,7 +65,7 @@ runs:
         fi
 
         # the CLI is pinned; the packages it adds stay on their latest releases on purpose (see docs/unity-version-support.md)
-        npm install -g openupm-cli@4.5.2
+        npm install -g openupm-cli@5.0.8
         openupm add com.utilities.buildpipeline
         if [ "$needs_test_framework" = true ]; then
           openupm add com.unity.test-framework
