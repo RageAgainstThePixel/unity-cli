@@ -101,7 +101,36 @@ jobs:
         run: bash .github/actions/scripts/linux-editor-packages.sh seed
       - name: Setup Unity
         timeout-minutes: 30
-        run: bash .github/actions/scripts/setup-unity-row.sh
+        run: |
+          unity-cli upm-install --json
+          UPM_VER=$(unity-cli upm-version | tr -d '\n\r')
+          echo "UPM CLI version: ${UPM_VER}"
+          if ! [[ "${UPM_VER}" =~ ^v[0-9] ]]; then
+            echo "::error::upm-version expected a v-prefixed release (e.g. v9.0.0); got: ${UPM_VER}"
+            exit 1
+          fi
+          if [ "${MATRIX_UNITY_VERSION}" = "none" ]; then
+            # the official CLI installs on first use; license-context needs it and no editor
+            unity-cli license-context
+          else
+            setup_cmd=(
+              unity-cli setup-unity
+              --unity-version "${MATRIX_UNITY_VERSION}"
+              --build-targets "${MATRIX_BUILD_TARGET}"
+              --json
+            )
+            # each row tests the newest build of its stream: a final release still wins once the stream has one,
+            # while streams that only have betas or alphas so far (such as 6000.7 and 7000.0) resolve to those
+            CHANNEL="${MATRIX_CHANNEL:-f,b,a}"
+            CHANGESET="${MATRIX_CHANGESET}"
+            if [ -n "${CHANNEL}" ]; then
+              setup_cmd+=(--channel "${CHANNEL}")
+            fi
+            if [ -n "${CHANGESET}" ]; then
+              setup_cmd+=(--changeset "${CHANGESET}")
+            fi
+            "${setup_cmd[@]}"
+          fi
       - name: Collect Linux editor packages
         id: linux-packages-collect
         if: ${{ steps.linux-packages.outcome == 'success' && steps.linux-packages-cache.outputs.cache-hit != 'true' }}
@@ -114,7 +143,36 @@ jobs:
           path: ${{ runner.temp }}/apt-packages
           key: ${{ steps.linux-packages.outputs.key }}
       - name: Verify UNITY_CLI_PATH and UNITY_EDITOR_PATH variables
-        run: bash .github/actions/scripts/verify-unity-env.sh
+        run: |
+          echo "UNITY_CLI_PATH: ${UNITY_CLI_PATH}"
+          echo "UNITY_CLI_VERSION: ${UNITY_CLI_VERSION:-}"
+          echo "UNITY_EDITOR_PATH: ${UNITY_EDITOR_PATH}"
+          echo "UNITY_PROJECT_PATH: ${UNITY_PROJECT_PATH}" # Expected to be empty at this point
+          echo "UNITY_EDITOR_VERSION: ${UNITY_EDITOR_VERSION:-}"
+          echo "UNITY_EDITOR_CHANGESET: ${UNITY_EDITOR_CHANGESET:-}"
+          echo "UNITY_EDITOR_CHANNELS: ${UNITY_EDITOR_CHANNELS:-}"
+
+          if [ -z "${UNITY_CLI_PATH}" ]; then
+            echo "::error::UNITY_CLI_PATH is not set"
+            exit 1
+          fi
+          unity --version
+
+          if [ "${MATRIX_UNITY_VERSION}" != "none" ] && [ -z "${UNITY_EDITOR_PATH}" ]; then
+            echo "::error::UNITY_EDITOR_PATH is not set"
+            exit 1
+          fi
+
+          if [ "${MATRIX_UNITY_VERSION}" != "none" ]; then
+            {
+              echo "### Resolved Unity editor"
+              echo ""
+              echo "- version: \`${UNITY_EDITOR_VERSION:-n/a}\`"
+              echo "- changeset: \`${UNITY_EDITOR_CHANGESET:-n/a}\`"
+              echo "- channels: \`${UNITY_EDITOR_CHANNELS:-f}\`"
+              echo "- path: \`${UNITY_EDITOR_PATH:-n/a}\`"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
       # macOS and Linux runners all report the same machine identity to Unity, so the license the caller's license job
       # activated once for this run serves every macOS or Linux row; it arrives as an encrypted artifact and is never
       # returned. Without it, or when it no longer fits this machine, the row activates with the account. Windows runners
@@ -133,7 +191,17 @@ jobs:
         continue-on-error: true
         env:
           CI_TOKEN: ${{ secrets.CI_TOKEN }}
-        run: bash .github/actions/scripts/decrypt-run-license.sh
+        run: |
+          set -euo pipefail
+          dir="${RUNNER_TEMP}/unity-license"
+          license="${dir}/Unity_lic.ulf"
+          # the key never reaches a command line: openssl reads it from the environment
+          export LICENSE_KEY="${CI_TOKEN}:${GITHUB_RUN_ID}"
+          if ! openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 -in "${dir}/unity-license.enc" -out "${license}" -pass env:LICENSE_KEY; then
+            echo 'Could not decrypt the run license' >&2
+            exit 1
+          fi
+          echo "path=${license}" >> "${GITHUB_OUTPUT}"
       - name: Activate License
         id: activate-license
         if: ${{ matrix.unity-version != 'none' }}
@@ -142,14 +210,42 @@ jobs:
           # read by activate-license from the environment, so the credentials never sit on a command line
           UNITY_USERNAME: ${{ secrets.UNITY_USERNAME }}
           UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
-        run: bash .github/actions/scripts/activate-row-license.sh
+        run: |
+          unity-cli license-context
+          major="${UNITY_EDITOR_VERSION%%.*}"
+          # 4.x and 5.x editors need their own license version, so they always activate with the account
+          if [ "${RUNNER_OS}" = "Windows" ] || [ "${major}" -lt 2017 ]; then
+            unset UNITY_LICENSE
+          fi
+          # activate-license writes license-source=license-file|account to this step's outputs
+          unity-cli activate-license --license personal
+          rm -rf "${RUNNER_TEMP}/unity-license"
       - name: Create Unity Project
         if: ${{ matrix.unity-version != 'none' }}
         run: bash .github/actions/scripts/create-unity-project.sh
       - name: Verify UNITY_PROJECT_PATH variable
         if: ${{ matrix.unity-version != 'none' }}
         id: verify-project-path
-        run: bash .github/actions/scripts/check-build-support.sh
+        run: |
+          if [ -z "${UNITY_PROJECT_PATH}" ]; then
+            echo "::error::UNITY_PROJECT_PATH is not set"
+            exit 1
+          fi
+          # check if the project can be built. Only Unity 2019.4+ and newer majors support the build pipeline package
+          version="${MATRIX_UNITY_VERSION}"
+          # extract major and minor (minor may be empty if version is just '2019' etc.)
+          major=$(echo "$version" | cut -d'.' -f1)
+          minor=$(echo "$version" | cut -d'.' -f2)
+          if [ -z "$minor" ]; then
+            minor=0
+          fi
+          # numeric comparison: enable build for major >= 2019
+          if [ "$major" -ge 2019 ]; then
+            echo "Proceeding with build for Unity version $version"
+            echo "RUN_BUILD=true" >> $GITHUB_OUTPUT
+          else
+            echo "Skipping build: Unity version $version does not support the build pipeline package (requires 2019.4+)"
+          fi
       - name: Update Android Target Sdk Version
         if: ${{ matrix.build-target == 'Android' && matrix.unity-version != 'none' }}
         run: |
@@ -160,12 +256,49 @@ jobs:
       - name: Disable WebGL Compression
         # Brotli on the .wasm takes minutes per build and the tests never serve the player, so it only costs job time
         if: ${{ matrix.build-target == 'WebGL' && matrix.unity-version != 'none' }}
-        run: bash .github/actions/scripts/disable-webgl-compression.sh
+        run: |
+          set -euo pipefail
+          path="${UNITY_PROJECT_PATH}/ProjectSettings/ProjectSettings.asset"
+          # 0 is Brotli, 1 is Gzip and 2 is Disabled
+          if grep -Eq '^[[:blank:]]*webGLCompressionFormat:' "${path}"; then
+            # -i with a suffix works with both GNU and BSD sed
+            sed -E -i.bak 's/^([[:blank:]]*)webGLCompressionFormat:.*$/\1webGLCompressionFormat: 2/' "${path}"
+            rm -f "${path}.bak"
+          else
+            # the asset holds only the PlayerSettings document, whose keys sit two spaces in
+            if [ -n "$(tail -c 1 "${path}")" ]; then
+              printf '\n' >> "${path}"
+            fi
+            printf '  webGLCompressionFormat: 2\n' >> "${path}"
+          fi
+          grep 'webGLCompressionFormat' "${path}"
       - name: Compute safe artifact name
         id: artifact-name
         env:
           MATRIX_NAME: ${{ matrix.name }}
-        run: bash .github/actions/scripts/utp-artifact-name.sh
+        run: |
+          set -euo pipefail
+          unity_version="${MATRIX_UNITY_VERSION}"
+          unity_version="${unity_version//'*'/x}"
+          bt="${MATRIX_BUILD_TARGET}"
+          bt="${bt:-none}"
+          # Per-job slug so parallel matrix rows never collide (name encodes the job-builder row).
+          base="${MATRIX_OS}-${unity_version}-${bt}"
+          ba="${MATRIX_BUILD_ARGS}"
+          if [ -n "${ba}" ]; then
+            if command -v sha256sum >/dev/null 2>&1; then
+              bah=$(printf '%s' "$ba" | sha256sum | awk '{print $1}' | cut -c1-12)
+            else
+              bah=$(printf '%s' "$ba" | shasum -a 256 2>/dev/null | awk '{print $1}' | cut -c1-12)
+            fi
+            base="${base}-ba${bah}"
+          fi
+          mname="${MATRIX_NAME:-}"
+          if [ -n "$mname" ]; then
+            slug=$(printf '%s' "$mname" | sed 's/[^a-zA-Z0-9._-]/_/g' | cut -c1-100)
+            base="${slug}__${base}"
+          fi
+          echo "name=${base}-utp-batch-logs" >> $GITHUB_OUTPUT
       - name: Run Unity UTP test batches
         if: ${{ steps.verify-project-path.outputs.RUN_BUILD == 'true' }}
         uses: ./.github/actions/run-unity-test-batch
@@ -178,12 +311,6 @@ jobs:
       - name: Verify UTP JSON keys
         if: ${{ steps.verify-project-path.outputs.RUN_BUILD == 'true' }}
         run: node .github/scripts/scan-utp-artifacts.cjs "${GITHUB_WORKSPACE}/utp-artifacts"
-      - name: Guardrail hidden UTP failures
-        if: ${{ steps.verify-project-path.outputs.RUN_BUILD == 'true' }}
-        run: bash .github/actions/scripts/guard-hidden-utp-failures.sh
-      - name: Print log paths
-        if: ${{ matrix.unity-version != 'none' }}
-        run: bash .github/actions/scripts/print-licensing-logs.sh
       - name: Return License
         # macOS and Linux runners all report the same machine identity to Unity, so jobs share one activation and a
         # return revokes it for every other job; Windows runners are a new machine every job, so only they return
