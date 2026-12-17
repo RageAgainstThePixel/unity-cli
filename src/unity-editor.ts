@@ -16,7 +16,7 @@ import {
     redactSensitiveLiterals,
 } from './utilities';
 import { HasErrorAnnotation, UnityCli, UnityCliEnvironment, UnityCliError, UnityCliExitPhrase } from './unity-cli';
-import { FindLicenseExhaustedLine } from './failure-markers';
+import { FindGradleDownloadLine, FindLicenseExhaustedLine, GRADLE_DOWNLOAD_FAILURE } from './failure-markers';
 import {
     IsExecutableNamed,
     IsPathUnder,
@@ -470,7 +470,9 @@ export class UnityEditor {
                 } else if (exitCode !== 0) {
                     // a run that stopped because no license seat was free names it, so the failure is marked retryable
                     const licenseLine = FindLicenseExhaustedLine(logTail?.errorLines ?? []);
-                    const detail = licenseLine ? `: ${licenseLine}` : '';
+                    // likewise a build that stopped because Gradle could not download a dependency
+                    const gradleLine = licenseLine ? undefined : await this.findGradleDownloadLine(logTail, editorLogPath);
+                    const detail = licenseLine ? `: ${licenseLine}` : gradleLine ? `: ${GRADLE_DOWNLOAD_FAILURE}: ${gradleLine}` : '';
 
                     // only unity run's exit codes follow the official CLI's table; an editor launched directly keeps its own
                     if (unityRunOutput !== undefined) {
@@ -483,6 +485,25 @@ export class UnityEditor {
                 // a cancelled run did not finish, so it must not end the command with exit code 0
                 throw Error('The Unity run was cancelled');
             }
+        }
+    }
+
+    /**
+     * The Gradle line of a failed run that names a dependency download that failed. The error lines carry only the
+     * first line of each message, so the Editor log is searched when they do not name one.
+     */
+    private async findGradleDownloadLine(logTail: LogTailResult | null, logPath: string | undefined): Promise<string | undefined> {
+        const line = FindGradleDownloadLine(logTail?.errorLines ?? []);
+
+        if (line || !logPath) {
+            return line;
+        }
+
+        try {
+            return FindGradleDownloadLine((await fs.promises.readFile(logPath, 'utf-8')).split(/\r?\n/));
+        } catch (error) {
+            this.logger.debug(`Could not read ${logPath}: ${error}`);
+            return undefined;
         }
     }
 

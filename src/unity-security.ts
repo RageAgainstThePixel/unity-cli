@@ -1,5 +1,6 @@
 import { Logger, LogLevel } from './logging';
 import { UnityVersion } from './unity-version';
+import { RetryApiCall } from './utilities';
 import {
     UnityReleasesClient,
     GetUnityReleasesData,
@@ -447,14 +448,10 @@ async function findRelease(unityVersion: UnityVersion): Promise<UnityRelease | u
 
 async function getReleases(query: NonNullable<GetUnityReleasesData['query']>): Promise<UnityRelease[]> {
     const releasesClient = new UnityReleasesClient();
-    const { data, error } = await releasesClient.api.Release.getUnityReleases({
+    const data = await RetryApiCall('the Unity Releases API', () => releasesClient.api.Release.getUnityReleases({
         url: '/unity/editor/release/v1/releases',
         query,
-    } as GetUnityReleasesData);
-
-    if (error) {
-        throw new Error(`the Unity Releases API returned ${JSON.stringify(error)}`);
-    }
+    } as GetUnityReleasesData));
 
     return data?.results ?? [];
 }

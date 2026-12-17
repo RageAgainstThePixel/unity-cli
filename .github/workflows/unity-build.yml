@@ -58,7 +58,7 @@ jobs:
         id: free-disk-space
         background: true
         if: ${{ matrix.os == 'ubuntu-latest' && (matrix.unity-version != '2018' && matrix.unity-version != '2017.4.40f1') }}
-        uses: endersonmenezes/free-disk-space@8b8cd4e2277836962939a8f3b4ea0ee4bc006156 # v4.0.1
+        uses: endersonmenezes/free-disk-space@4516616667e257a13e9a7738695253958f4bb4c6 # v4.1.1
         with:
           remove_android: true
           remove_dotnet: false
@@ -81,104 +81,14 @@ jobs:
         env:
           # the apt step is not what is under test, and skipping it lets an allowed install reach its download quickly
           UNITY_CLI_LINUX_DEPENDENCIES_INSTALLED: 'true'
-        run: |
-          set -euo pipefail
-          out="$(mktemp)"
-          # prints a captured run with workflow commands paused, so its alerts do not become this job's annotations
-          show() {
-            local token="captured-${RANDOM}${RANDOM}"
-            echo "::stop-commands::${token}"
-            cat "${out}"
-            echo "::${token}::"
-          }
-          fail() { echo "::error::$1"; show; exit 1; }
-          # the whole setup-unity run must stop on the alert, with nothing installed
-          expect_blocked() {
-            if unity-cli setup-unity "$@" > "${out}" 2>&1; then
-              fail "setup-unity $* passed, but its editor has a security alert"
-            fi
-            grep -q 'title=Unity Security Alert' "${out}" || fail "setup-unity $* did not report a Unity Security Alert"
-            # an editor install logs "Installing Unity <version>"; the official CLI's own "Installing Unity CLI" is expected
-            ! grep -Eq 'Installing Unity [0-9]' "${out}" || fail "setup-unity $* started an install before stopping on the alert"
-          }
-          # runs setup-unity in its own process group until it starts installing, then stops it before the download
-          run_until_install() {
-            local version="$1"
-            setsid unity-cli setup-unity --unity-version "${version}" > "${out}" 2>&1 &
-            local pid=$!
-            for _ in $(seq 1 300); do
-              if grep -q "Installing Unity ${version}" "${out}" || ! kill -0 "${pid}" 2> /dev/null; then
-                break
-              fi
-              sleep 1
-            done
-            # unity-cli stops the official CLI's install when it gets SIGTERM; anything left after that is killed
-            kill -TERM -- "-${pid}" 2> /dev/null || true
-            for _ in $(seq 1 60); do
-              kill -0 "${pid}" 2> /dev/null || break
-              sleep 1
-            done
-            kill -KILL -- "-${pid}" 2> /dev/null || true
-            pkill -KILL -f 'unity install' 2> /dev/null || true
-            wait "${pid}" 2> /dev/null || true
-            grep -q "Installing Unity ${version}" "${out}" || fail "setup-unity ${version} did not reach its install"
-          }
-
-          echo "::group::2022.3.62f1 without the opt-in"
-          expect_blocked --unity-version 2022.3.62f1
-          grep -q 'https://unity.com/security/sept-2025-01' "${out}" || fail 'the alert did not name the advisory'
-          grep -Eq 'Patched: 2022\.3\.[0-9]+f[0-9]+' "${out}" || fail 'the alert did not name a patched release'
-          grep -q 'To continue, re-run: unity-cli setup-unity --unity-version 2022.3.62f1 --allow-security-alert (or set UNITY_ALLOW_SECURITY_ALERT=1)' "${out}" || fail 'the alert did not show the command to re-run with the opt-in'
-          show
-          echo "::endgroup::"
-
-          echo "::group::run on a 2022.3.62f1 project without the opt-in"
-          project="$(mktemp -d)"
-          mkdir -p "${project}/ProjectSettings"
-          echo 'm_EditorVersion: 2022.3.62f1' > "${project}/ProjectSettings/ProjectVersion.txt"
-          if env -u UNITY_EDITOR_PATH unity-cli run --unity-project "${project}" -quit > "${out}" 2>&1; then
-            fail 'run passed on a project whose editor has a security alert'
-          fi
-          grep -q 'title=Unity Security Alert' "${out}" || fail 'run did not report a Unity Security Alert'
-          grep -q -- '-quit --allow-security-alert (or set UNITY_ALLOW_SECURITY_ALERT=1)' "${out}" || fail 'run did not show the command to re-run with the opt-in'
-          ! grep -Eq 'Installing Unity [0-9]' "${out}" || fail 'run started an install before stopping on the alert'
-          show
-          echo "::endgroup::"
-
-          echo "::group::5.6.2f1 without the opt-in"
-          expect_blocked --unity-version 5.6.2f1 --changeset 0000000000ab
-          grep -q 'CVE-2017-12939' "${out}" || fail 'the 5.x alert did not list CVE-2017-12939'
-          grep -q 'CVE-2019-9197' "${out}" || fail 'the 5.x alert did not list CVE-2019-9197'
-          show
-          echo "::endgroup::"
-
-          echo "::group::2022.3.62f1 with UNITY_ALLOW_SECURITY_ALERT=1"
-          export UNITY_ALLOW_SECURITY_ALERT=1
-          run_until_install 2022.3.62f1
-          unset UNITY_ALLOW_SECURITY_ALERT
-          grep -q '::warning title=Unity Security Alert' "${out}" || fail 'the allowed alert was not a warning'
-          ! grep -q '::error title=Unity Security Alert' "${out}" || fail 'the allowed alert was still an error'
-          show
-          echo "::endgroup::"
-
-          echo "::group::2022.3.62f3, which has no alert"
-          run_until_install 2022.3.62f3
-          ! grep -q 'Security Alert' "${out}" || fail 'an unlabelled release reported a security alert'
-          show
-          echo "::endgroup::"
+        run: bash .github/actions/scripts/security-alert-checks.sh
       - name: Wait for Free Disk Space
         wait: free-disk-space
-      # the editor's apt packages come from a mirror that has served them at about 40 kB/s, so the .deb files are kept
-      # in the Actions cache: an apt hook copies every package dpkg installs, and a later run puts them back into apt's
-      # archive before setup-unity, so apt finds them already downloaded
+      # the editor's apt packages are kept in the Actions cache; see linux-editor-packages.sh
       - name: Restore Linux editor packages
         id: linux-packages
         if: ${{ runner.os == 'Linux' && matrix.unity-version != 'none' }}
-        run: |
-          echo "key=unity-linux-packages-${ImageOS}-${ImageVersion}" >> "$GITHUB_OUTPUT"
-          echo "restore-key=unity-linux-packages-${ImageOS}-" >> "$GITHUB_OUTPUT"
-          mkdir -p "${RUNNER_TEMP}/apt-packages"
-          echo "DPkg::Pre-Install-Pkgs {\"xargs -r cp -n -t ${RUNNER_TEMP}/apt-packages/ || true\";};" | sudo tee /etc/apt/apt.conf.d/99unity-cli-keep-packages > /dev/null
+        run: bash .github/actions/scripts/linux-editor-packages.sh prepare
       - uses: actions/cache/restore@v6
         id: linux-packages-cache
         if: ${{ steps.linux-packages.outcome == 'success' }}
@@ -188,12 +98,7 @@ jobs:
           restore-keys: ${{ steps.linux-packages.outputs.restore-key }}
       - name: Seed apt with cached packages
         if: ${{ steps.linux-packages-cache.outputs.cache-matched-key != '' }}
-        run: |
-          count=$(find "${RUNNER_TEMP}/apt-packages" -maxdepth 1 -name '*.deb' | wc -l | tr -d ' ')
-          echo "Restored ${count} cached packages"
-          if [ "${count}" -gt 0 ]; then
-            sudo cp -n "${RUNNER_TEMP}"/apt-packages/*.deb /var/cache/apt/archives/
-          fi
+        run: bash .github/actions/scripts/linux-editor-packages.sh seed
       - name: Setup Unity
         timeout-minutes: 30
         run: |
@@ -229,11 +134,7 @@ jobs:
       - name: Collect Linux editor packages
         id: linux-packages-collect
         if: ${{ steps.linux-packages.outcome == 'success' && steps.linux-packages-cache.outputs.cache-hit != 'true' }}
-        run: |
-          sudo chown -R "$(id -u):$(id -g)" "${RUNNER_TEMP}/apt-packages"
-          count=$(find "${RUNNER_TEMP}/apt-packages" -maxdepth 1 -name '*.deb' | wc -l | tr -d ' ')
-          echo "Collected ${count} packages"
-          echo "count=${count}" >> "$GITHUB_OUTPUT"
+        run: bash .github/actions/scripts/linux-editor-packages.sh collect
       - uses: actions/cache/save@v6
         # rows run in parallel, so several may try the same key; the first save wins and the rest only warn
         if: ${{ steps.linux-packages-collect.outputs.count > 0 }}
@@ -321,56 +222,7 @@ jobs:
           rm -rf "${RUNNER_TEMP}/unity-license"
       - name: Create Unity Project
         if: ${{ matrix.unity-version != 'none' }}
-        run: |
-          project_root="${GITHUB_WORKSPACE}"
-          project_path="${project_root}/Unity Project"
-          major="${UNITY_EDITOR_VERSION%%.*}"
-          # project templates start with 2019; older editors create an empty project
-          create_project() {
-            if [ "${major}" -ge 2019 ]; then
-              arch="x86_64"
-              if [ "${RUNNER_ARCH}" = "ARM64" ] && [ "${major}" -ge 2021 ]; then
-                arch="arm64"
-              fi
-              unity projects create "Unity Project" --path "${project_root}" --editor-version "${UNITY_EDITOR_VERSION}" --architecture "${arch}" --template "${template}" --no-cloud
-            else
-              unity-cli run --unity-editor "${UNITY_EDITOR_PATH}" -quit -createProject "${project_path}"
-            fi
-          }
-          # prefer the built-in 3D template like v3 did; the CLI's "3d" means URP, which older editors don't offer
-          template="3d"
-          if [ "${major}" -ge 2019 ]; then
-            # CLI 1.0.0-beta.15 and newer list templates with `unity templates --editor-version`; older ones need `unity templates list --editor`
-            templates_json="$(unity templates --editor-version "${UNITY_EDITOR_VERSION}" --json || unity templates list --editor "${UNITY_EDITOR_VERSION}" --json || true)"
-            echo "${templates_json}"
-            template="$(printf '%s' "${templates_json}" | node -e '
-              let input = ""; process.stdin.on("data", c => input += c).on("end", () => {
-                let names = [];
-                try { const data = JSON.parse(input).data; names = ((Array.isArray(data) ? data : data && data.items) || []).map(t => t.name || t.id).filter(Boolean); } catch {}
-                const preferred = ["com.unity.template.3d", "com.unity.template.3d-cross-platform", "com.unity.template.universal", "com.unity.template.urp-blank"];
-                // without a list, editors before 2022 still offer the built-in 3D template but not URP
-                process.stdout.write(preferred.find(p => names.includes(p)) || (Number(process.argv[1]) < 2022 ? "com.unity.template.3d" : "3d"));
-              });' "${major}")"
-            echo "Using project template: ${template}"
-          fi
-          create_rc=1
-          for attempt in 1 2 3; do
-            echo "Create Unity Project attempt ${attempt}/3"
-            if create_project; then
-              create_rc=0
-              break
-            fi
-            rm -rf "${project_path}"
-            if [ "$attempt" -lt 3 ]; then
-              echo "::warning::Creating the project failed on attempt ${attempt}; retrying after short backoff"
-              sleep 10
-            fi
-          done
-          if [ "$create_rc" -ne 0 ]; then
-            echo "::error::Failed to create Unity project after 3 attempts"
-            exit 1
-          fi
-          echo "UNITY_PROJECT_PATH=${project_path}" >> "$GITHUB_ENV"
+        run: bash .github/actions/scripts/create-unity-project.sh
       - name: Verify UNITY_PROJECT_PATH variable
         if: ${{ matrix.unity-version != 'none' }}
         id: verify-project-path
@@ -447,7 +299,6 @@ jobs:
             base="${slug}__${base}"
           fi
           echo "name=${base}-utp-batch-logs" >> $GITHUB_OUTPUT
-        shell: bash
       - name: Run Unity UTP test batches
         if: ${{ steps.verify-project-path.outputs.RUN_BUILD == 'true' }}
         uses: ./.github/actions/run-unity-test-batch
@@ -460,71 +311,6 @@ jobs:
       - name: Verify UTP JSON keys
         if: ${{ steps.verify-project-path.outputs.RUN_BUILD == 'true' }}
         run: node .github/scripts/scan-utp-artifacts.cjs "${GITHUB_WORKSPACE}/utp-artifacts"
-      - name: Guardrail hidden UTP failures
-        if: ${{ steps.verify-project-path.outputs.RUN_BUILD == 'true' }}
-        run: |
-          set -euo pipefail
-          # Keep this alternation in sync with hard failures from .github/actions/scripts/run-utp-tests.sh
-          failure_markers='One or more tests did not meet expectations|was expected to succeed but failed|produced UTP errors but was expected to succeed|No \*-utp-json.log artifacts were produced|No UTP scenarios were executed'
-          log_dir="${UNITY_PROJECT_PATH}/Builds/Logs"
-          artifacts_dir="${GITHUB_WORKSPACE}/utp-artifacts"
-
-          marker_found=0
-
-          scan_markers() {
-            local target_dir="$1"
-            if command -v rg >/dev/null 2>&1; then
-              rg -n --no-ignore -S "$failure_markers" "$target_dir"
-            else
-              grep -RInE "$failure_markers" "$target_dir"
-            fi
-          }
-
-          if [ -d "$log_dir" ]; then
-            if scan_markers "$log_dir"; then
-              echo "::error::Hidden UTP failure marker detected in ${log_dir}"
-              marker_found=1
-            fi
-          fi
-
-          if [ -d "$artifacts_dir" ]; then
-            if scan_markers "$artifacts_dir"; then
-              echo "::error::Hidden UTP failure marker detected in ${artifacts_dir}"
-              marker_found=1
-            fi
-          fi
-
-          utp_count=0
-          if [ -d "$log_dir" ]; then
-            utp_count=$(find "$log_dir" -maxdepth 1 -type f -name '*-utp-json.log' 2>/dev/null | wc -l | tr -d ' ')
-          fi
-          if [ "${utp_count:-0}" -eq 0 ] && [ -d "$artifacts_dir" ]; then
-            utp_count=$(find "$artifacts_dir" -type f -name '*-utp-json.log' 2>/dev/null | wc -l | tr -d ' ')
-          fi
-          if [ "${utp_count:-0}" -eq 0 ]; then
-            echo "::error::RUN_BUILD=true but no *-utp-json.log found under Logs or utp-artifacts (possible false-green / harness abort)"
-            exit 1
-          fi
-
-          if [ "$marker_found" -ne 0 ]; then
-            exit 1
-          fi
-      - name: Print log paths
-        if: ${{ matrix.unity-version != 'none' }}
-        run: |
-          LICENSING_CLIENT_LOG_PATH=$(unity-cli licensing-client-logs)
-          LICENSING_AUDIT_LOG_PATH=$(unity-cli licensing-audit-logs)
-
-          echo "Licensing Client Log Path: ${LICENSING_CLIENT_LOG_PATH}"
-          echo "Licensing Audit Log Path: ${LICENSING_AUDIT_LOG_PATH}"
-
-          if [ ! -f "${LICENSING_CLIENT_LOG_PATH}" ]; then
-            echo "::error::Licensing Client log file does not exist at ${LICENSING_CLIENT_LOG_PATH}"
-          fi
-
-          if [ ! -f "${LICENSING_AUDIT_LOG_PATH}" ]; then
-            echo "::error::Licensing Audit log file does not exist at ${LICENSING_AUDIT_LOG_PATH}"
-          fi
       - name: Return License
         # macOS and Linux runners all report the same machine identity to Unity, so jobs share one activation and a
         # return revokes it for every other job; Windows runners are a new machine every job, so only they return

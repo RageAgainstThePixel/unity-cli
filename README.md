@@ -313,7 +313,7 @@ unity-cli upm-pack --source <path-to-package-folder> --destination <output-path>
 
 ## Retryable Failures
 
-When a command fails because no license seats are free or the network dropped, unity-cli adds a notice titled `unity-license-exhausted` or `unity-transient-failure` on GitHub Actions. [retry-failed-jobs](https://github.com/RageAgainstThePixel/retry-failed-jobs) reruns the failed jobs when every failure carries one of those markers. Official CLI exit code 7 (a Unity service was unreachable) is marked transient; exit code 8 (`unity test` ran and tests failed) is never marked.
+When a command fails because no license seats are free or the network dropped, unity-cli adds a notice titled `unity-license-exhausted` or `unity-transient-failure` on GitHub Actions. [retry-failed-jobs](https://github.com/RageAgainstThePixel/retry-failed-jobs) reruns the failed jobs when every failure carries one of those markers. Official CLI exit code 7 (a Unity service was unreachable) and an Android build that stopped because Gradle could not download a dependency are marked transient; exit code 8 (`unity test` ran and tests failed) is never marked.
 
 ## Environment Variables
 

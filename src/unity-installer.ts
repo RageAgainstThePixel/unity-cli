@@ -17,8 +17,14 @@ import { UnityVersion } from './unity-version';
 import { FindAbsolutePath, HasErrorAnnotation, UnityCli, UnityCliError } from './unity-cli';
 import { IsPathUnder } from './process-tracker';
 import { ClearExecutableStack } from './elf';
+import { ReportHubLogOnFailure } from './hub-logs';
+import { DefaultHubInstallPath } from './editor-uninstall';
+import { FindMissingModules } from './editor-verify';
+import { ChooseInstallRoot, RunWithInstallPath, CliModuleInfo, EstimateInstallBytes, WindowsDriveRoots } from './install-disk';
 import {
     DownloadFile,
+    FetchText,
+    RetryApiCall,
     DownloadOptions,
     Exec,
     GetTempDir,
@@ -31,6 +37,9 @@ import {
 
 /** Exit codes the official CLI documents as retryable: network, install locked and timeout. */
 const RETRYABLE_EXIT_CODES = [7, 9, 14];
+
+/** The official CLI's exit code for an install where an item failed (INSTALL_FAILED). */
+const INSTALL_FAILED_EXIT_CODE = 6;
 
 /**
  * Packages the Unity Linux Editor needs that Ubuntu runners do not ship.
@@ -81,6 +90,19 @@ export DEBIAN_FRONTEND=noninteractive
 # a stalled mirror must not hold the job: apt retries slow requests, and each step has a hard limit
 APT_OPTS="-o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=3 -o DPkg::Lock::Timeout=120"
 timeout 300 apt-get $APT_OPTS update
+# some hosted runners list no Ubuntu archive for their own release (only jammy and Microsoft's packages), so apt has no
+# packages to match jammy's against and the install below cannot be solved; the release's own archive is added then
+codename=$(sed -n 's/^VERSION_CODENAME=//p' /etc/os-release)
+if grep -qs '^ID=ubuntu$' /etc/os-release && [ -n "$codename" ] && [ "$codename" != "jammy" ] && ! apt-cache policy 2> /dev/null | grep -q "o=Ubuntu,.*n=$codename,"; then
+  echo "apt lists no Ubuntu archive for $codename; adding archive.ubuntu.com"
+  keyring=/usr/share/keyrings/ubuntu-archive-keyring.gpg
+  options=""
+  if [ -f "$keyring" ]; then
+    options="[signed-by=$keyring] "
+  fi
+  printf 'deb %shttps://archive.ubuntu.com/ubuntu %s main universe\\ndeb %shttps://archive.ubuntu.com/ubuntu %s-updates main universe\\n' "$options" "$codename" "$options" "$codename" > /etc/apt/sources.list.d/unity-cli-release.list
+  timeout 300 apt-get $APT_OPTS update
+fi
 # without pulseaudio, FMOD logs audio device errors on 2019 and 2020 editors; it pulls in about 38 MB,
 # which the runners' Azure mirror has taken over 10 minutes to serve. Ubuntu 26.04 only ships libxml2.so.16, so libxml2
 # comes from jammy there for the libxml2.so.2 the editor links against
@@ -160,6 +182,8 @@ export class UnityInstaller {
     /** The 5.x release being installed from the archive, and its installers' published integrity values. */
     private archiveVersion: UnityVersion | undefined;
     private archiveIntegrity: Map<string, string> | undefined;
+    /** Whether the caller chose the install folder, which is then never moved to another drive. */
+    private installPathChosen = false;
 
     /**
      * @param cli The official Unity CLI to use. Installed on demand when omitted.
@@ -186,6 +210,7 @@ export class UnityInstaller {
     public async SetInstallPath(installPath: string): Promise<void> {
         const cli = await this.GetCli();
         await cli.SetInstallPath(path.resolve(installPath));
+        this.installPathChosen = true;
     }
 
     /**
@@ -273,29 +298,48 @@ export class UnityInstaller {
                 await this.installLinuxDependencies(unityVersion);
             }
 
-            this.logger.ci(`Installing Unity ${unityVersion.toString()}...`);
-            const args = ['install', unityVersion.version];
+            const roomy = await this.chooseRoomyInstallDrive(cli, requestedModules, info.moduleInfo);
+            const install = async (): Promise<string | undefined> => {
+                this.logger.ci(`Installing Unity ${unityVersion.toString()}...`);
+                const args = ['install', unityVersion.version];
 
-            if (unityVersion.changeset) {
-                args.push('--changeset', unityVersion.changeset);
-            }
-
-            args.push('--architecture', unityVersion.architecture.toLowerCase());
-
-            if (requestedModules.length > 0) {
-                for (const module of requestedModules) {
-                    this.logger.ci(`  > with module: ${module}`);
+                if (unityVersion.changeset) {
+                    args.push('--changeset', unityVersion.changeset);
                 }
 
-                args.push('--module', ...requestedModules, '--child-modules');
-            }
+                args.push('--architecture', unityVersion.architecture.toLowerCase());
 
-            args.push('--accept-eula', '--yes');
-            await this.execWithRetry(cli, args);
-            editorPath = await this.findCliEditor(cli, unityVersion);
+                if (requestedModules.length > 0) {
+                    for (const module of requestedModules) {
+                        this.logger.ci(`  > with module: ${module}`);
+                    }
+
+                    args.push('--module', ...requestedModules, '--child-modules');
+                }
+
+                args.push('--accept-eula', '--yes');
+                await this.execWithRetry(cli, args);
+                // found, and registered with the CLI, while the install folder it sits in is still the current one
+                return await this.findCliEditor(cli, unityVersion);
+            };
+
+            if (roomy) {
+                editorPath = await RunWithInstallPath(
+                    { get: () => cli.GetInstallPath(), set: installPath => cli.SetInstallPath(installPath) },
+                    roomy.current,
+                    roomy.installPath,
+                    install,
+                    message => this.logger.warn(message));
+            } else {
+                editorPath = await install();
+            }
 
             if (!editorPath) {
                 throw new Error(`Unity ${unityVersion.toString()} was installed, but its editor could not be found`);
+            }
+
+            if (roomy) {
+                await this.ensureEditorRegistered(cli, unityVersion, editorPath);
             }
         } else if (requestedModules.length > 0) {
             this.logger.ci(`Installing modules for Unity ${unityVersion.toString()}: ${requestedModules.join(', ')}`);
@@ -307,7 +351,7 @@ export class UnityInstaller {
                 '--child-modules',
                 '--accept-eula',
                 '--yes'
-            ]);
+            ], { version: unityVersion.version, architecture: unityVersion.architecture.toLowerCase(), modules: requestedModules });
         }
 
         if (unityVersion.isGreaterThanOrEqualTo('6000.0.0')) {
@@ -322,16 +366,19 @@ export class UnityInstaller {
         return editorPath;
     }
 
-    private async execWithRetry(cli: UnityCli, args: string[]): Promise<void> {
+    private async execWithRetry(cli: UnityCli, args: string[], verify?: { version: string; architecture: string; modules: string[] }): Promise<void> {
         let result = await cli.Run(args, { stream: true });
 
         if (RETRYABLE_EXIT_CODES.includes(result.exitCode)) {
             this.logger.warn(`unity ${args[0]} failed with exit code ${result.exitCode}, retrying...`);
+            // downloads that finished are kept, so the retried install does not fetch them again
             result = await cli.Run(args[0] === 'install' ? [...args, '--resume'] : args, { stream: true });
         }
 
         // install-modules fails when every requested module is already installed
         if (result.exitCode !== 0 && args[0] === 'install-modules' && `${result.stdout}${result.stderr}`.includes('No modules found to install')) {
+            // the CLI says this when nothing is left to install, which a module whose installer failed earlier must not look like
+            await this.verifyModulesInstalled(cli, verify);
             this.logger.info('The requested modules are already installed.');
             return;
         }
@@ -339,7 +386,33 @@ export class UnityInstaller {
         if (result.exitCode !== 0) {
             // a retryable code that outlasts the retry is named as one, so ClassifyFailure marks it for a later rerun
             const retryable = RETRYABLE_EXIT_CODES.includes(result.exitCode) ? 'retryable ' : '';
-            throw new UnityCliError(`unity ${args.join(' ')} failed with ${retryable}exit code ${result.exitCode}`, result.exitCode, HasErrorAnnotation(`${result.stdout}\n${result.stderr}`));
+            // the CLI's own output stops at "INSTALL_FAILED"; the reason is only in its log file
+            const reasons = ReportHubLogOnFailure(args[0] ?? 'install');
+            const reason = reasons.length > 0 ? `: ${reasons.join('; ')}` : '';
+            throw new UnityCliError(`unity ${args.join(' ')} failed with ${retryable}exit code ${result.exitCode}${reason}`, result.exitCode, HasErrorAnnotation(`${result.stdout}\n${result.stderr}`));
+        }
+    }
+
+    /**
+     * Fails when the CLI does not report a requested module as installed. `unity editors verify` lists the editor and
+     * each installed module by id with a status; when its result has another shape the modules cannot be checked, which
+     * is warned about and the install stands.
+     */
+    private async verifyModulesInstalled(cli: UnityCli, verify: { version: string; architecture: string; modules: string[] } | undefined): Promise<void> {
+        if (!verify || verify.modules.length === 0) {
+            return;
+        }
+
+        const { exitCode, envelope } = await cli.RunJson<unknown>(['editors', 'verify', verify.version, '--architecture', verify.architecture]);
+        const missing = FindMissingModules(envelope?.data, verify.modules);
+
+        if (missing === undefined) {
+            this.logger.warn(`Could not confirm the modules of Unity ${verify.version} with unity editors verify (exit code ${exitCode}, no component list in its result); trusting the CLI's report that they are installed`);
+            return;
+        }
+
+        if (missing.length > 0) {
+            throw new UnityCliError(`unity install-modules found nothing to install, but ${missing.join(', ')} ${missing.length > 1 ? 'are' : 'is'} not installed for Unity ${verify.version}`, INSTALL_FAILED_EXIT_CODE, false);
         }
     }
 
@@ -347,10 +420,64 @@ export class UnityInstaller {
      * Reads a release's modules and warnings with `unity editors info`.
      * @returns The module ids, undefined when they could not be read, and the warnings the CLI returned.
      */
-    private async getEditorInfo(cli: UnityCli, unityVersion: UnityVersion): Promise<{ modules: string[] | undefined; warnings: unknown[] }> {
-        const { exitCode, envelope } = await cli.RunJson<{ modules?: { id: string }[] }>(['editors', 'info', unityVersion.version]);
+    private async getEditorInfo(cli: UnityCli, unityVersion: UnityVersion): Promise<{ modules: string[] | undefined; moduleInfo: CliModuleInfo[] | undefined; warnings: unknown[] }> {
+        const { exitCode, envelope } = await cli.RunJson<{ modules?: CliModuleInfo[] }>(['editors', 'info', unityVersion.version]);
         const warnings = Array.isArray(envelope?.warnings) ? envelope.warnings : [];
-        return { modules: exitCode === 0 ? envelope?.data?.modules?.map(module => module.id) : undefined, warnings };
+        const moduleInfo = exitCode === 0 ? envelope?.data?.modules : undefined;
+        return { modules: moduleInfo?.map(module => module.id), moduleInfo, warnings };
+    }
+
+    /**
+     * Picks the drive with room when the default one is too small for this install. A full drive fails the module
+     * installers with "Error happened while executing the installer", and hosted Windows runners keep about 28 GB free
+     * on C:, which an editor with the Android, UWP and Windows modules can use up.
+     * The official CLI only installs to its global install path, so the install runs with that path switched and the
+     * caller puts it back afterwards: the user's Hub setting is never left changed. Only the default folder is moved;
+     * a folder chosen with --install-path or the CLI stays.
+     */
+    private async chooseRoomyInstallDrive(cli: UnityCli, requestedModules: string[], moduleInfo: CliModuleInfo[] | undefined): Promise<{ current: string; installPath: string } | undefined> {
+        if (process.platform !== 'win32' || this.installPathChosen) {
+            return undefined;
+        }
+
+        try {
+            const current = await cli.GetInstallPath();
+
+            if (path.resolve(current).toLowerCase() !== path.resolve(DefaultHubInstallPath()).toLowerCase()) {
+                return undefined;
+            }
+
+            const choice = ChooseInstallRoot(current, EstimateInstallBytes(moduleInfo, requestedModules, true), WindowsDriveRoots());
+
+            if (!choice) {
+                return undefined;
+            }
+
+            const gb = (bytes: number) => (bytes / (1024 * 1024 * 1024)).toFixed(1);
+            this.logger.warn(`${current} has ${gb(choice.currentFree)} GB free, too little for this install. Installing to ${choice.installPath} (${gb(choice.chosenFree)} GB free) instead; the Unity Hub install path is put back afterwards.`);
+            return { current, installPath: choice.installPath };
+        } catch (error) {
+            this.logger.warn(`Could not check the free disk space for the install: ${error}`);
+            return undefined;
+        }
+    }
+
+    /**
+     * Makes sure the CLI still finds an editor that was installed outside its install path once that path is back.
+     */
+    private async ensureEditorRegistered(cli: UnityCli, unityVersion: UnityVersion, editorPath: string): Promise<void> {
+        const { exitCode, envelope } = await cli.RunJson(['editors', 'path', unityVersion.version]);
+
+        if (exitCode === 0 && envelope?.success !== false && resolveEditorExecutable(FindAbsolutePath(envelope?.data))) {
+            return;
+        }
+
+        this.logger.warn(`The CLI does not list Unity ${unityVersion.version} after the install path was restored, registering ${editorPath}`);
+        const result = await cli.Run(['editors', 'add', editorPath]);
+
+        if (result.exitCode !== 0) {
+            this.logger.warn(`unity editors add exited with code ${result.exitCode}`);
+        }
     }
 
     /**
@@ -617,14 +744,10 @@ export class UnityInstaller {
     private static async getReleaseIntegrity(unityVersion: UnityVersion): Promise<Map<string, string>> {
         const integrity = new Map<string, string>();
         const releasesClient = new UnityReleasesClient();
-        const { data, error } = await releasesClient.api.Release.getUnityReleases({
+        const data = await RetryApiCall(`Reading the checksums for Unity ${unityVersion.version}`, () => releasesClient.api.Release.getUnityReleases({
             url: '/unity/editor/release/v1/releases',
             query: { version: unityVersion.version, limit: 5 },
-        } as GetUnityReleasesData);
-
-        if (error) {
-            throw new Error(`Failed to read the checksums for Unity ${unityVersion.version}: ${JSON.stringify(error)}`);
-        }
+        } as GetUnityReleasesData));
 
         const collect = (entries: unknown): void => {
             if (!Array.isArray(entries)) { return; }
@@ -1033,11 +1156,7 @@ done
         Logger.instance.debug(`Get Unity Release: ${JSON.stringify(request, null, 2)}`);
 
         async function getRelease() {
-            const { data, error } = await releasesClient.api.Release.getUnityReleases(request);
-
-            if (error) {
-                throw new Error(`Failed to get Unity releases: ${JSON.stringify(error, null, 2)}`);
-            }
+            const data = await RetryApiCall('Getting the Unity releases', () => releasesClient.api.Release.getUnityReleases(request));
 
             if (!data || !data.results || data.results.length === 0) {
                 throw new Error(`No Unity releases found for version: ${version}`);
@@ -1081,13 +1200,9 @@ done
         }
 
         try {
+            // transient failures (5xx, 429, 408, network) are retried inside the API call
             return await getRelease();
         } catch (error) {
-            if (error instanceof Error && error.message.includes('fetch failed')) {
-                // Transient network error, retry once
-                return await getRelease();
-            }
-
             throw new Error(`Failed to get Unity releases: ${error}`);
         }
     }
@@ -1095,12 +1210,7 @@ done
     private static async fallbackVersionLookup(unityVersion: UnityVersion): Promise<UnityVersion> {
         const url = `https://unity.com/releases/editor/whats-new/${unityVersion.version}`;
         Logger.instance.debug(`Fetching release page: "${url}"`);
-        const response = await fetch(url);
-        const responseText = await response.text();
-
-        if (!response.ok) {
-            throw new Error(`Failed to fetch changeset for Unity ${unityVersion.toString()} [${response.status}] "${url}"`);
-        }
+        const responseText = await FetchText(url);
 
         const match = responseText.match(/unityhub:\/\/(?<version>\d+\.\d+\.\d+[abcfpx]?\d*)\/(?<changeset>[a-zA-Z0-9]+)/);
 
